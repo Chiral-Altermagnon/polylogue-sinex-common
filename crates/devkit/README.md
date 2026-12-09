@@ -148,15 +148,25 @@ built to run it (`None` for all), so a caller can pass them to Cargo as
 
 ## Landing
 
-`cargo xtask land <number>` squash-merges one pull request once its
-required checks are green and the base commit the `check` workflow tested
-(its "tested base" annotation) is still current for the packages the pull
-request changes; otherwise it merges the base branch into the pull
-request's branch and waits again. `cargo xtask land --queue` is the landing
+`cargo xtask land <number>` lands one pull request once the required checks
+on its head are green. When the default branch requires a status the head
+does not carry (the `check` status a staging run gives), it tests the pull
+request alone on a staging commit, as the queue does, and merges it when
+green. Otherwise it squash-merges it when the base commit the `check`
+workflow tested (its "tested base" annotation) is still current for the
+packages the pull request changes, and if not it merges the base branch into
+the pull request's branch and waits again. `cargo xtask land --queue` is the landing
 queue: each cycle it puts the ready pull requests, oldest first, as squash
 commits on one staging commit on the default branch's tip, dispatches the
-`check` workflow on it (input `rev`, run titled `Staging <rev>`), merges the
-batch in order when that run is green and splits it in half when red. The
+`check` workflow on it (input `rev`, run titled `Staging <rev>`), and merges
+the batch in order when that run is green on an unmoved default branch; when
+red it splits the batch in half. The staging run's last step, `land.sh --mark
+success|failure` at the revision the product's lock pins, posts the commit
+status `check` with the run's own token on each member's head, naming the
+merged tree and the run (a failure only on a pull request staged alone), so
+branch protection can require `check` from GitHub Actions. `land.sh --staged`
+is a master push run's lookup of the successful staging run of its exact
+tree, so the push need not run the suite again. The
 rules (the required checks, and whether unresolved review conversations
 block a merge) come from the default branch's protection on GitHub, so the
 same script serves every repository. The script is `src/land.sh`; it needs
