@@ -109,8 +109,14 @@ passes explicit package selectors through to Cargo.
 
 `devkit::local_link::LocalLink` builds several Cargo workspaces against one
 checkout of a Git dependency. The product supplies the repository URL, patch
-path, and each workspace's existing lock and original-backup paths. Its CLI
-owns checkout discovery and user-facing messages.
+path, and each workspace's existing lock and original-backup paths.
+
+`devkit::cli::CommonLink` is the `link-common [CHECKOUT]` and `unlink-common`
+pair for polylogue-sinex-common, which a product's xtask flattens and passes
+to `devkit::cli::common_link(command, extra_locks)`. The checkout defaults to
+`$POLYLOGUE_SINEX_COMMON`, else `../polylogue-sinex-common`; the patch is
+`COMMON_PATCH_FILE`. `extra_locks` names further workspaces' locks (Polylogue:
+`fuzz/Cargo.lock`), each linked when it exists or a link left its backup.
 
 `link(checkout)` discovers the shared crates, writes the Cargo patch, keeps
 the original locks and resolves every workspace. A crate still resolving to
@@ -266,6 +272,18 @@ of `DEVKIT_SCRATCH` when the job runner supplies one (and removes it after the
 job, even a killed one), otherwise a child of `/dev/shm`. Tests of real
 filesystem durability use `TEST_DURABLE_TMPDIR`. Nextest 0.9.143 or newer is
 required.
+
+`devkit::wait::until(what, ready)` blocks until `ready` holds and
+`wait::until_async` (feature `tokio`) awaits it on the tokio timer. Both fail
+after one shared deadline, 30 seconds times `DEVKIT_WAIT_SCALE` when set (a
+positive number, at most 2880; anything else panics), so
+tests do not each choose their own limit.
+
+`devkit::process::Held::start(test, configure)` re-executes the test binary to
+run one worker test and returns once that worker has stopped itself at
+`process::stop_here()`; `Held::kill` then kills it exactly there. The worker
+returns at once unless `process::is_held_worker()`, so ordinary runs pass it.
+hashed-blobs' crash tests use it.
 
 ### PostgreSQL
 

@@ -470,9 +470,7 @@ impl Run {
             }
             let outcomes = junit::outcomes(&xml)
                 .map_err(|error| format!("invalid test report at {}: {error}", junit.display()))?;
-            run.tests.extend(outcomes);
-            run.test_reported = true;
-            Ok(())
+            run.report_tests(outcomes)
         });
         drop(temp);
         result.and(report)
@@ -549,6 +547,22 @@ impl Run {
             Ok(())
         } else {
             Err(format!("`{}` exited with {status}", describe(command)).into())
+        }
+    }
+
+    /// Takes one step's reported test outcomes. A failed test among them
+    /// fails the step even when the test runner exited successfully; an
+    /// earlier step's failures are that step's.
+    fn report_tests(&mut self, outcomes: Vec<TestOutcome>) -> Result {
+        let failed = outcomes
+            .iter()
+            .filter(|outcome| outcome.status == TestStatus::Failed)
+            .count();
+        self.tests.extend(outcomes);
+        self.test_reported = true;
+        match failed {
+            0 => Ok(()),
+            failed => Err(format!("{failed} reported tests failed").into()),
         }
     }
 
