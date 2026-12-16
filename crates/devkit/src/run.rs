@@ -8,6 +8,15 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+mod cache;
+pub const LINTS: &[&str] = &[
+    "--",
+    "-Dwarnings",
+    "-Dclippy::let_underscore_must_use",
+    "-Dclippy::map_err_ignore",
+    "-Dclippy::dbg_macro",
+];
+
 const RESULT_ENV: &str = "DEVKIT_RUN_RESULT";
 const JUNIT_DIR: &str = "DEVKIT_JUNIT_DIR";
 
@@ -152,7 +161,7 @@ impl Tree {
                 .current_dir(root)
                 .stderr(Stdio::null())
                 .output()
-                .map_err(|_| format!("git {} unavailable", args[0]))?;
+                .map_err(|e| format!("git {} unavailable: {e}", args[0]))?;
             if !output.status.success() {
                 return Err(format!("git {} failed", args[0]));
             }
@@ -183,19 +192,19 @@ impl Tree {
                     hasher.update(&(name.len() as u64).to_le_bytes());
                     hasher.update(name);
                     let path = root.join(std::ffi::OsStr::from_bytes(name));
-                    let metadata =
-                        fs::symlink_metadata(&path).map_err(|_| "untracked metadata unreadable")?;
+                    let metadata = fs::symlink_metadata(&path)
+                        .map_err(|_io| "untracked metadata unreadable")?;
                     if metadata.file_type().is_symlink() {
                         hasher.update(b"symlink\0");
                         let target =
-                            fs::read_link(&path).map_err(|_| "untracked symlink unreadable")?;
+                            fs::read_link(&path).map_err(|_io| "untracked symlink unreadable")?;
                         let bytes = target.as_os_str().as_bytes();
                         hasher.update(&(bytes.len() as u64).to_le_bytes());
                         hasher.update(bytes);
                     } else if metadata.is_file() {
                         hasher.update(b"file\0");
                         hasher.update(&(metadata.permissions().mode() & 0o111).to_le_bytes());
-                        let bytes = fs::read(&path).map_err(|_| "untracked file unreadable")?;
+                        let bytes = fs::read(&path).map_err(|_io| "untracked file unreadable")?;
                         hasher.update(&(bytes.len() as u64).to_le_bytes());
                         hasher.update(&bytes);
                     } else {
@@ -253,6 +262,7 @@ pub struct Run {
     pub diagnostics: Vec<Diagnostic>,
     pub tests: Vec<TestOutcome>,
     pub failure: Option<String>,
+    cache: Option<cache::CompilerCache>,
     clock: Instant,
     target: Option<PathBuf>,
     test_reported: bool,
@@ -310,6 +320,7 @@ impl Run {
             diagnostics: Vec::new(),
             tests: Vec::new(),
             failure: None,
+            cache: cache::CompilerCache::start(),
             clock: Instant::now(),
             target: None,
             test_reported: false,
@@ -375,6 +386,20 @@ impl Run {
     /// keeping warnings and errors as diagnostics.
     pub fn cargo(&mut self, name: &str, args: &[&str]) -> Result {
         self.cargo_with(name, args, &[])
+    }
+
+    /// The same strict lint gate for all workspaces, including database-backed builds.
+    pub fn clippy(&mut self, extra: &[&str], env: &[(String, String)]) -> Result {
+        let mut args = vec![
+            "clippy",
+            "--locked",
+            "--workspace",
+            "--all-targets",
+            "--keep-going",
+        ];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(LINTS);
+        self.cargo_with("clippy", &args, env)
     }
 
     pub fn cargo_with(&mut self, name: &str, args: &[&str], env: &[(String, String)]) -> Result {
@@ -566,7 +591,9 @@ impl Run {
                         continue;
                     }
                     let rendered = message["message"]["rendered"].as_str().unwrap_or_default();
-                    let _ = stderr.write_all(rendered.as_bytes());
+                    stderr
+                        .write_all(rendered.as_bytes())
+                        .map_err(|e| e.to_string())?;
                     self.diagnostics.extend(found);
                 }
                 Ok(message)
@@ -579,7 +606,7 @@ impl Run {
                 }
                 Ok(_) => {}
                 Err(_) => {
-                    let _ = writeln!(stderr, "{line}");
+                    writeln!(stderr, "{line}").map_err(|e| e.to_string())?;
                 }
             }
         }
@@ -627,8 +654,47 @@ impl Run {
             self.failure.get_or_insert_with(|| reason.into());
         }
         let elapsed = self.clock.elapsed();
+        if let Some(cache) = self.cache.take() {
+            cache.report();
+        }
+        #[cfg(feature = "history")]
+        let median = self
+            .record
+            .as_ref()
+            .and_then(|(store, id)| store.prior_median(*id).ok().flatten())
+            .filter(|ms| *ms > 0.);
+        #[cfg(not(feature = "history"))]
+        let median: Option<f64> = None;
         let id = self.finish_history(elapsed);
         eprintln!("{}", self.summary(elapsed, id));
+        let first = self
+            .tests
+            .iter()
+            .find(|t| t.status == TestStatus::Failed)
+            .map(|t| format!("{} {}", t.binary, t.name))
+            .or_else(|| {
+                self.diagnostics
+                    .iter()
+                    .find(|d| d.level == "error")
+                    .map(|d| d.text.clone())
+            })
+            .or_else(|| self.failure.clone())
+            .unwrap_or_default();
+        let comparison = median.map_or_else(
+            || "no baseline".to_string(),
+            |ms| format!("{:.2}× median", elapsed.as_secs_f64() * 1000. / ms),
+        );
+        eprintln!(
+            "{} {} {:.2}s ({comparison}) {}",
+            if self.failure.is_some() {
+                "FAIL"
+            } else {
+                "PASS"
+            },
+            self.command,
+            elapsed.as_secs_f64(),
+            first.lines().next().unwrap_or_default()
+        );
         if self.json_result {
             let written = writeln!(io::stdout().lock(), "{}", self.result_json(id));
             if let Err(error) = written {
