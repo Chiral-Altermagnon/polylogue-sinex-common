@@ -1,5 +1,5 @@
 //! Protected squash landing from host-verified, committed snapshots.
-//! Only a green combined tree may be merged, in its original order.
+//! Each batch advances the protected branch once, to a checked tree.
 use serde_json::Value;
 use std::{fs::File, process::Command, thread, time::Duration};
 
@@ -11,7 +11,52 @@ mod staging;
 mod tests;
 
 use pulls::Pull;
-use staging::{Proposal, Receipt};
+use staging::{Batch, CheckedBatch};
+
+/// A task number can be reused. Pair it with its original AgentCTL job ID
+/// in every lookup, including the command in a failure comment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Job {
+    task: u64,
+    id: String,
+}
+
+impl Job {
+    fn new(task: u64, id: &str) -> Result<Self, String> {
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return Err("invalid AgentCTL job ID".into());
+        }
+        Ok(Self {
+            task,
+            id: id.into(),
+        })
+    }
+}
+
+impl std::str::FromStr for Job {
+    type Err = String;
+
+    fn from_str(reference: &str) -> Result<Self, String> {
+        let (task, id) = reference
+            .split_once('/')
+            .ok_or("expected TASK_NUMBER/JOB_ID")?;
+        Self::new(
+            task.parse()
+                .map_err(|error| format!("invalid task number: {error}"))?,
+            id,
+        )
+    }
+}
+
+impl std::fmt::Display for Job {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.task, self.id)
+    }
+}
 
 const AUTHOR: &str = "landing-queue@users.noreply.github.com";
 
@@ -81,7 +126,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         ],
     )?;
     let (repo, branch) = info.split_once('\t').ok_or("missing default branch")?;
-    let _lock = if dry || verify {
+    let queue_lock = if dry || verify {
         None
     } else {
         let dir = git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
@@ -92,23 +137,29 @@ pub fn run(args: &[String]) -> Result<(), String> {
     };
     let numbers = number.into_iter().collect::<Vec<_>>();
     loop {
-        let result = pulls::ready(repo, branch, &numbers, verify).and_then(|members| {
-            if members.is_empty() && number.is_some() {
-                return Err("pull request not ready or already sent back".into());
-            }
-
-            if members.is_empty() {
-                return Ok(());
-            }
-            batch(repo, branch, members, dry, verify)
-        });
-        match &result {
-            Ok(()) => println!("land: cycle complete"),
-            Err(e) => eprintln!("land: cycle failed: {e}"),
+        let members = pulls::ready(repo, branch, &numbers, verify)?;
+        if members.is_empty() && number.is_some() {
+            return Err("pull request not ready or already sent back".into());
         }
+        // Failed checks are ordinary decisions. Infrastructure and publication
+        // errors stop the controller, including a lost reply after a push.
+        let failures = if members.is_empty() {
+            Vec::new()
+        } else {
+            batch(repo, branch, members, dry, verify)?
+        };
         if once || dry || number.is_some() {
-            return result;
+            drop(queue_lock);
+            return if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(failures.join("\n"))
+            };
         }
+        for failure in failures {
+            eprintln!("land: {failure}");
+        }
+        println!("land: cycle complete");
         thread::sleep(Duration::from_secs(60))
     }
 }
@@ -119,44 +170,37 @@ fn prefixes(len: usize) -> Vec<Vec<usize>> {
     lengths.into_iter().map(|n| (0..n).collect()).collect()
 }
 
-// A cone is a reason to isolate a change, never proof that it broke a test.
+// Check suspects separately before blaming any change for a failed test.
 fn isolation(len: usize, suspects: &[usize]) -> Vec<Vec<usize>> {
     let mut rest = vec![];
-    let mut groups = vec![];
+    let mut sets = vec![];
     for index in 0..len {
         if suspects.is_empty() || suspects.contains(&index) {
-            groups.push(vec![index])
+            sets.push(vec![index])
         } else {
             rest.push(index)
         }
     }
     if !rest.is_empty() {
-        groups.push(rest)
+        sets.push(rest)
     }
-    groups
+    sets
 }
 
-// Evidence can overlap. Never let a speculative red prefix veto a
-// successful full proposal, or join two independent green trees.
+// A failed single cannot be rescued by an unrelated change. Never join
+// independently passing sets into a tree that was not checked.
 fn disposition<'a>(
-    n: usize,
     checks: impl Iterator<Item = (&'a [usize], bool)>,
 ) -> (Vec<usize>, Option<&'a [usize]>) {
     let checks: Vec<_> = checks.collect();
-    if let Some(&(full, _)) = checks
-        .iter()
-        .find(|(group, green)| *green && group.len() == n)
-    {
-        return (vec![], Some(full));
-    }
     let rejected: Vec<_> = checks
         .iter()
-        .filter(|(group, green)| !green && group.len() == 1)
+        .filter(|(indices, green)| !green && indices.len() == 1)
         .map(|(g, _)| g[0])
         .collect();
     let best = checks
         .into_iter()
-        .filter(|(group, green)| *green && group.iter().all(|i| !rejected.contains(i)))
+        .filter(|(indices, green)| *green && indices.iter().all(|i| !rejected.contains(i)))
         .map(|(g, _)| g)
         .max_by_key(|g| (g.len(), std::cmp::Reverse(*g)));
     (rejected, best)
@@ -168,7 +212,7 @@ fn batch(
     members: Vec<Pull>,
     dry: bool,
     verify: bool,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     let base = tip(branch)?;
     let mut fetch = vec!["fetch", "-q", "--no-tags", "origin", &base];
     fetch.extend(members.iter().map(|p| p.head.as_str()));
@@ -185,14 +229,14 @@ fn batch(
         }
     }
     if accepted.is_empty() {
-        return Err("no clean merge".into());
+        return Ok(vec!["no clean merge".into()]);
     }
     println!(
         "staging {:?} on {base}",
         accepted.iter().map(|p| p.number).collect::<Vec<_>>()
     );
     if dry {
-        return Ok(());
+        return Ok(Vec::new());
     }
     if !verify {
         protection(repo, branch)?;
@@ -211,7 +255,15 @@ fn batch(
     });
     let mut members = vec![];
     let mut proofs = vec![];
-    let mut errors = vec![];
+    let mut failures = vec![];
+    let mut errors = Vec::new();
+    let mut cycle = Cycle {
+        repo,
+        branch,
+        base: &base,
+        verify,
+        base_passed: None,
+    };
     for (p, result) in accepted.into_iter().zip(results) {
         match result {
             Ok(check) if check.digest.is_some() => {
@@ -220,26 +272,75 @@ fn batch(
             }
             Ok(check) => {
                 let failure = failure::diagnose(
-                    check.job,
+                    &check.job,
                     check.junit.as_deref(),
                     &base,
                     std::slice::from_ref(&p.head),
                 )?;
-                if !verify {
-                    send_back(repo, &p, &base, check.job, &failure.summary)?
+                match cycle.reject(&p, &check, &failure.summary) {
+                    Ok(message) => failures.push(message),
+                    Err(error) => errors.push(error),
                 }
-                errors.push(format!("#{}: {}", p.number, failure.summary));
             }
             Err(e) => errors.push(format!("#{}: {e}", p.number)),
         }
     }
-    if !members.is_empty() {
-        decide(repo, branch, &base, &members, &proofs, verify)?
+    if !errors.is_empty() {
+        return Err(errors.join("\n"));
     }
-    if errors.is_empty() {
+    if !members.is_empty() {
+        cycle.decide(&members, &proofs, &mut failures)?;
+    }
+    Ok(failures)
+}
+
+struct Cycle<'a> {
+    repo: &'a str,
+    branch: &'a str,
+    base: &'a str,
+    verify: bool,
+    base_passed: Option<bool>,
+}
+
+impl Cycle<'_> {
+    fn reject(&mut self, p: &Pull, check: &gate::Check, summary: &str) -> Result<String, String> {
+        let message = format!("#{}: {summary}", p.number);
+        if self.verify {
+            return Ok(message);
+        }
+        // A broken default branch must still admit a fix. Establish that
+        // this is a regression before asking its author for a new commit.
+        if self.base_passed.is_none() {
+            self.base_passed = Some(gate::check(self.repo, self.base)?.digest.is_some());
+        }
+        if self.base_passed != Some(true) {
+            return Ok(format!(
+                "{message} Base {} also failed, withheld comment.",
+                self.base
+            ));
+        }
+        if pulls::ready(self.repo, self.branch, &[p.number], false)?
+            .iter()
+            .any(|now| now.head == p.head)
+            && tip(self.branch)? == self.base
+        {
+            send_back(self.repo, p, self.base, &check.job, summary)?;
+        }
+        Ok(message)
+    }
+
+    fn validate(&self, members: &[Pull], indices: &[usize]) -> Result<(), String> {
+        let numbers: Vec<_> = indices.iter().map(|&i| members[i].number).collect();
+        let current = pulls::ready(self.repo, self.branch, &numbers, self.verify)?;
+        if !indices.iter().all(|&i| {
+            current
+                .iter()
+                .any(|q| q.number == members[i].number && q.head == members[i].head)
+        }) || tip(self.branch)? != self.base
+        {
+            return Err("base or ready heads changed during staging".into());
+        }
         Ok(())
-    } else {
-        Err(errors.join("\n"))
     }
 }
 
@@ -256,7 +357,7 @@ fn protection(repo: &str, branch: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn send_back(repo: &str, p: &Pull, base: &str, job: u64, summary: &str) -> Result<(), String> {
+fn send_back(repo: &str, p: &Pull, base: &str, job: &Job, summary: &str) -> Result<(), String> {
     let text = format!(
         "<!-- land-queue sent back {} -->\n{summary} Base `{base}`.\n\nReproduce with `cargo xtask reproduce {job}`. Push a new head to requeue.",
         p.head
@@ -276,126 +377,120 @@ fn send_back(repo: &str, p: &Pull, base: &str, job: u64, summary: &str) -> Resul
     Ok(())
 }
 
-fn round(
-    repo: &str,
-    base: &str,
-    members: &[Pull],
-    proofs: &[gate::Check],
-    groups: Vec<Vec<usize>>,
-    checked: &mut Vec<Receipt>,
-) -> Result<(), String> {
-    let mut pending = vec![];
-    for group in groups {
-        if checked.iter().any(|r| r.proposal.group == group) {
-            continue;
+impl Cycle<'_> {
+    fn check_sets(
+        &mut self,
+        members: &[Pull],
+        proofs: &[gate::Check],
+        sets: Vec<Vec<usize>>,
+        checked: &mut Vec<CheckedBatch>,
+        failures: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let repo = self.repo;
+        let base = self.base;
+        let mut pending = vec![];
+        for indices in sets {
+            if checked.iter().any(|r| r.batch.indices == indices) {
+                continue;
+            }
+            if let Some(batch) = Batch::build(base, members, indices)? {
+                pending.push(batch)
+            }
         }
-        if let Some(proposal) = Proposal::build(base, members, group)? {
-            pending.push(proposal)
+        let results = thread::scope(|s| {
+            let jobs: Vec<_> = pending
+                .into_iter()
+                .map(|p| s.spawn(move || p.check(repo, proofs)))
+                .collect();
+            jobs.into_iter()
+                .map(|job| job.join().expect("staging worker"))
+                .collect::<Vec<_>>()
+        });
+        let mut errors = Vec::new();
+        for result in results {
+            match result {
+                Ok(r) => {
+                    if r.check.digest.is_none()
+                        && let [i] = r.batch.indices[..]
+                    {
+                        let failure = r.diagnose(base)?;
+                        match self.reject(&members[i], &r.check, &failure.summary) {
+                            Ok(message) => failures.push(message),
+                            Err(e) => errors.push(e),
+                        }
+                    }
+                    checked.push(r);
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("\n"))
         }
     }
-    let results = thread::scope(|s| {
-        let jobs: Vec<_> = pending
-            .into_iter()
-            .map(|p| s.spawn(move || p.check(repo, proofs)))
-            .collect();
-        jobs.into_iter()
-            .map(|job| job.join().expect("staging worker"))
-            .collect::<Vec<_>>()
-    });
-    let mut failures = vec![];
-    for result in results {
-        match result {
-            Ok(r) => checked.push(r),
-            Err(e) => failures.push(e),
-        }
-    }
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(failures.join("\n"))
-    }
-}
 
-fn decide(
-    repo: &str,
-    branch: &str,
-    base: &str,
-    members: &[Pull],
-    proofs: &[gate::Check],
-    verify: bool,
-) -> Result<(), String> {
-    let n = members.len();
-    let mut checked = vec![];
-    round(repo, base, members, proofs, prefixes(n), &mut checked)?;
-    let full = checked.last().ok_or("no staging result")?;
-    if full.proposal.group.len() != n {
-        return Err("combined proposal unavailable".into());
-    }
-    let red = full.check.digest.is_none();
-    if red && n > 1 {
-        let diagnosis = full.diagnose(base)?;
-        println!("{}", diagnosis.summary);
-        round(
-            repo,
-            base,
-            members,
-            proofs,
-            isolation(n, &diagnosis.suspects),
-            &mut checked,
-        )?;
-    }
-    let numbers: Vec<_> = members.iter().map(|p| p.number).collect();
-    let current = pulls::ready(repo, branch, &numbers, verify)?;
-    if tip(branch)? != base
-        || !members.iter().all(|p| {
-            current
-                .iter()
-                .any(|q| q.number == p.number && p.head == q.head)
-        })
-    {
-        return Err("base or ready heads changed during staging".into());
-    }
-    let (rejected, best) = disposition(
-        n,
-        checked
-            .iter()
-            .map(|r| (r.proposal.group.as_slice(), r.check.digest.is_some())),
-    );
-    for i in &rejected {
-        let r = checked
-            .iter()
-            .find(|r| r.proposal.group == [*i])
-            .expect("red single");
-        let failure = r.diagnose(base)?;
-        if !verify {
-            send_back(repo, &members[*i], base, r.check.job, &failure.summary)?
+    fn decide(
+        &mut self,
+        members: &[Pull],
+        proofs: &[gate::Check],
+        failures: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let n = members.len();
+        let mut checked = vec![];
+        self.check_sets(members, proofs, prefixes(n), &mut checked, failures)?;
+        let full = checked.last().ok_or("no staging result")?;
+        if full.batch.indices.len() != n {
+            return Err("combined staging commit unavailable".into());
         }
-        eprintln!("{}", failure.summary);
-    }
-    if let Some(group) = best {
-        for &i in group {
-            gate::publish(repo, &members[i].head, &proofs[i])?
+        if n > 1
+            && (full.check.digest.is_none()
+                || checked
+                    .iter()
+                    .any(|r| r.batch.indices.len() == 1 && r.check.digest.is_none()))
+        {
+            let diagnosis = if full.check.digest.is_none() {
+                let failure = full.diagnose(self.base)?;
+                failures.push(failure.summary);
+                failure.suspects
+            } else {
+                checked
+                    .iter()
+                    .filter(|r| r.check.digest.is_none() && r.batch.indices.len() == 1)
+                    .map(|r| r.batch.indices[0])
+                    .collect()
+            };
+            self.check_sets(
+                members,
+                proofs,
+                isolation(n, &diagnosis),
+                &mut checked,
+                failures,
+            )?;
         }
-        if !verify {
-            protection(repo, branch)?;
+        let (_, best) = disposition(
             checked
                 .iter()
-                .find(|r| r.proposal.group == group)
-                .expect("selected receipt")
-                .proposal
-                .merge(repo, branch, base, members)?;
+                .map(|r| (r.batch.indices.as_slice(), r.check.digest.is_some())),
+        );
+        if let Some(indices) = best {
+            self.validate(members, indices)?;
+            for &i in indices {
+                gate::publish(self.repo, &members[i].head, &proofs[i])?
+            }
+            if !self.verify {
+                let selected = checked
+                    .iter()
+                    .find(|r| r.batch.indices == indices)
+                    .ok_or("missing selected check")?;
+                selected.merge(self, members)?;
+            }
         }
-    }
-    if red {
-        Err(format!(
-            "combined check failed; {} isolated failures",
-            rejected.len()
-        ))
-    } else {
         Ok(())
     }
 }
 
-pub(crate) fn reproduce(project: &str, job: u64) -> Result<(), String> {
+pub(crate) fn reproduce(project: &str, job: &Job) -> Result<(), String> {
     gate::reproduce(project, job)
 }

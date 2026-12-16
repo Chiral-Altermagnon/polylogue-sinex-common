@@ -1,8 +1,9 @@
-# Exercise both product tips against the selected common revision.
+# Exercise both product tips against common master.
 name: products
 
 on:
-  workflow_dispatch:
+  schedule:
+    - cron: "43 1 * * *"
 
 permissions:
   contents: read

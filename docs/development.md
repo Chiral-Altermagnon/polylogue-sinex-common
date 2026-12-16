@@ -39,10 +39,10 @@ Rust toolchain.
 
 A host may queue these commands through its own job runner.
 
-The landing queue requires a host-signed receipt at the submitted commit
+The landing queue requires a host-signed passing result at the submitted commit
 and checks the proposed merge tree. See [landing](../crates/devkit/README.md)
-for verification and reproduction. The optional `products` workflow resolves
-both product tips before linking to the selected common revision.
+for verification and reproduction. The nightly `products` workflow resolves
+both product tips before linking to common master.
 
 For a change spanning common and a product, use the explicit
 [local linking command](../README.md#depending-on-this-repository).
@@ -85,7 +85,7 @@ sccache server for non-incremental units without SQLx externs. Run
 Generation exports the shared verb table to `dev/verbs.json`.
 For common, select the lab with `--product polylogue` or `--product sinex`.
 
-Use `cargo xtask reproduce JOB` with the local job ID reported by the landing queue.
+Use `cargo xtask reproduce JOB` with the complete `TASK_NUMBER/JOB_ID` from the landing queue comment. This identifies the original job even if another job reuses its number.
 Use `fuzz list` to find targets, `coverage --output DIR` for coverage and
 `vm --output DIR` to run exported checks. See `run --help` and `bench --help`
 for workspace workloads. Where labd is installed, `lab -- /absolute/program`
