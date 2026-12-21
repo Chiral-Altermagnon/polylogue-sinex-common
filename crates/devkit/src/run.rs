@@ -19,6 +19,12 @@ pub const LINTS: &[&str] = &[
 ];
 
 const RESULT_ENV: &str = "DEVKIT_RUN_RESULT";
+/// Set by a merge check: every test step selects the tests affected since
+/// the merge base with this commit, as `--base` does.
+const TEST_BASE_ENV: &str = "DEVKIT_TEST_BASE";
+/// JUnit reports of an earlier run: every test step runs only the tests
+/// that failed there.
+const TEST_RERUN_ENV: &str = "DEVKIT_TEST_RERUN";
 const JUNIT_DIR: &str = "DEVKIT_JUNIT_DIR";
 
 // Multiple steps or processes can share the job's report directory. Never
@@ -426,7 +432,8 @@ impl Run {
     /// runner options in one invocation. An empty changed-file selection
     /// succeeds without building. When DEVKIT_JUNIT_DIR is set, each
     /// invocation leaves its own report in that job directory, including
-    /// test failures. Nested tests do not inherit the destination.
+    /// test failures. Nested tests inherit neither the destination nor the
+    /// merge-check narrowing.
     pub fn nextest(&mut self, name: &str, options: &Nextest) -> Result {
         self.nextest_with_setup(name, options, |_| Ok(Vec::new()))
     }
@@ -459,8 +466,22 @@ impl Run {
     ) -> Result {
         #[cfg(feature = "pg")]
         crate::pg::Server::prepare_run(&options.env);
+        let narrowing = crate::select::Narrowing {
+            base: env::var(TEST_BASE_ENV).ok().filter(|v| !v.is_empty()),
+            rerun: env::var_os(TEST_RERUN_ENV)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+        };
+        // A computed selection can name only ignored tests (a fixture another
+        // test starts); running none of them is then the right outcome.
+        let allow_no_tests =
+            options.allow_no_tests || narrowing.base.is_some() || narrowing.rerun.is_some();
         let (selected_args, unchanged) = self.step(&format!("{name} selection"), |run| {
-            Ok(crate::select::nextest_args(&run.root, &options.args)?)
+            Ok(crate::select::nextest_args(
+                &run.root,
+                &options.args,
+                &narrowing,
+            )?)
         })?;
         if unchanged {
             return self.step(name, |_| Ok(()));
@@ -515,7 +536,7 @@ impl Run {
         if !fail_fast_chosen {
             test.arg("--no-fail-fast");
         }
-        test.arg(if options.allow_no_tests {
+        test.arg(if allow_no_tests {
             "--no-tests=pass"
         } else {
             "--no-tests=fail"
@@ -525,6 +546,8 @@ impl Run {
         .args(&selected_args)
         .envs(env)
         .env_remove(JUNIT_DIR)
+        .env_remove(TEST_BASE_ENV)
+        .env_remove(TEST_RERUN_ENV)
         .env("XDG_STATE_HOME", &state)
         .current_dir(&self.root);
         let began = Instant::now();
