@@ -14,13 +14,25 @@ pub(super) struct Check {
 }
 
 /// The merge check of `commit` against `base`, the tip it would land on.
+/// A check the host interrupted (killed under memory pressure, timed out,
+/// cancelled) says nothing about the commit, so it runs once more before the
+/// queue gives up on it. The host keeps no interrupted result, so the second
+/// request runs again on its own, and a verdict another caller completed in
+/// between is reused rather than discarded.
 pub(super) fn check(repo: &str, commit: &str, base: &str) -> Result<Check, String> {
     let project = repo
         .split_once('/')
         .ok_or("missing repository")?
         .1
         .replace('-', "_");
-    invoke(&project, commit, Some(base), false)
+    match invoke(&project, commit, Some(base), false)? {
+        Ok(check) => Ok(check),
+        Err(job) => {
+            println!("job {job} was interrupted; checking {commit:.12} again");
+            invoke(&project, commit, Some(base), false)?
+                .map_err(|job| format!("job {job} interrupted twice"))
+        }
+    }
 }
 
 pub(super) fn reproduce(project: &str, reference: &Job) -> Result<(), String> {
@@ -39,7 +51,8 @@ pub(super) fn reproduce(project: &str, reference: &Job) -> Result<(), String> {
     let project = project.replace('-', "_");
     let commit = replay_commit(&project, reference, &job)?;
     let base = job["gate_base"].as_str();
-    let check = invoke(&project, commit, base, true)?;
+    let check = invoke(&project, commit, base, true)?
+        .map_err(|job| format!("job {job} was interrupted"))?;
     if check.digest.is_some() {
         println!("check passed on {commit}, job {}", check.job);
         Ok(())
@@ -62,7 +75,10 @@ fn replay_commit<'a>(project: &str, reference: &Job, job: &'a Value) -> Result<&
         .ok_or_else(|| "missing gate commit".into())
 }
 
-fn invoke(project: &str, commit: &str, base: Option<&str>, fresh: bool) -> Result<Check, String> {
+/// `Ok(Err(job))` is a check that did not finish.
+type Outcome = Result<Result<Check, Job>, String>;
+
+fn invoke(project: &str, commit: &str, base: Option<&str>, fresh: bool) -> Outcome {
     let tree = git(&["rev-parse", &format!("{commit}^{{tree}}")])?;
     let root = std::env::current_dir().map_err(|e| e.to_string())?;
     let mut command = Command::new("agentctl");
@@ -87,13 +103,7 @@ fn invoke(project: &str, commit: &str, base: Option<&str>, fresh: bool) -> Resul
     parse(project, commit, &tree, out.status.code(), &report)
 }
 
-fn parse(
-    project: &str,
-    commit: &str,
-    tree: &str,
-    code: Option<i32>,
-    report: &Value,
-) -> Result<Check, String> {
+fn parse(project: &str, commit: &str, tree: &str, code: Option<i32>, report: &Value) -> Outcome {
     if let Some(e) = report["error"].as_str() {
         return Err(e.into());
     }
@@ -131,14 +141,15 @@ fn parse(
             Some(digest.to_owned())
         }
         (Some(4), Some("failure"), Some(false)) => None,
-        _ => return Err(format!("job {job} incomplete or unverified")),
+        (Some(4), Some("incomplete"), Some(false)) => return Ok(Err(job)),
+        _ => return Err(format!("job {job} unverified")),
     };
-    Ok(Check {
+    Ok(Ok(Check {
         commit: commit.into(),
         job,
         junit,
         digest,
-    })
+    }))
 }
 
 pub(super) fn publish(repo: &str, head: &str, check: &Check) -> Result<(), String> {
