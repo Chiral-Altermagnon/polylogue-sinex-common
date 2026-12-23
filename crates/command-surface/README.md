@@ -423,8 +423,7 @@ authorship`; each product keeps its own stored columns.
   `CODEX_THREAD_ID`, `HERMES_SESSION_ID`, `GEMINI_CLI=1`) that its own
   environment lacks; the harness process ID comes from that ancestor. The transport
   adds what only it sees: whether its MCP server serves several sessions,
-  and the session an MCP call names in its per-call metadata (`_meta`,
-  available to operations as `RequestContext::metadata`). The server
+  and the session an MCP call names in its per-call metadata (`_meta`). The server
   records it after its own authentication; it never travels in the request
   JSON.
 - **The rules**, the same in both products: a hook identity from the
@@ -590,9 +589,10 @@ the request type cannot hold or the command line cannot read back.
 The table provides `parse_cli` and `cli_command`, help and completion, HTTP
 dispatch at `POST /v1` or each row's route (JSON, or a URL-encoded form with
 one `request` field, so a form works without JavaScript; `GET /v1/commands` lists the
-declarations with explicit surface capabilities), and MCP
-`tools/list` and `tools/call`. MCP hosts keep initialization,
-authentication, transport lifetime and cancellation notifications. Request
+declarations with explicit surface capabilities), and for MCP the tool list
+(`mcp_tools`) with the readers and writers of calls and replies. MCP hosts
+keep initialization, dispatch, authentication, transport lifetime and
+cancellation notifications. Request
 IDs are mandatory on every wire transport.
 
 A product's GET routes use `parse_http_query(operation, pairs, request_id)`
@@ -650,7 +650,10 @@ The server supplies `Caller::authenticated(scope, identity)` with its
 granted access and computed authorship; the identity stays a typed Rust
 value (`RequestContext::caller().identity::<T>()`). Products use a stable
 authenticated scope for retry identity across surfaces.
-`mcp_as` runs an MCP call for the caller the server supplies. `RequestContext::budget` resolves
+An MCP server that runs operations itself reads a call with
+`parse_mcp_call_as`, runs it with `OperationTable::call_as` and writes the
+reply with `mcp_result` or `mcp_refusal`. One that passes calls on to a daemon
+reads them with `parse_mcp_proxy_call` and replies with `mcp_tool_result`. `RequestContext::budget` resolves
 the answer's budget and
 `RequestContext::fit` fits sections, counting left-out lines and the
 envelope's lines as the request's surface prints them. `RequestContext::via`
@@ -710,8 +713,8 @@ whose values may also be comma-separated, and anything else `--name VALUE`;
 description: the opening, one line per step verb the tool adds (its signature
 and `StepDeclaration::sentence`, the first sentence of the step type's doc
 comment after a leading `` `verb WORDS`: ``), the signatures of the rows whose
-home it is and of a larger tool's rows it offers without some arguments
-(`operation_signature`), the closing and an example call.
+home it is and of a larger tool's rows it offers without some arguments, the
+closing and an example call.
 `DeclarationsBuilder::describe_tool` installs it as the tool's description once
 the rows and steps are declared.
 
