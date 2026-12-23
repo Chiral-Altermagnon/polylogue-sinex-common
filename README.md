@@ -15,7 +15,7 @@ Rust crates and development tooling shared by
 | [`authored`](crates/authored/README.md) | the authored-record header, which revisions are current (the descendant rule), stale-base checks, atomic requests, uniqueness slots, order keys |
 | [`authored-generator`](crates/authored-generator/README.md) | generated revision and withdrawal histories for both products' conformance tests |
 | [`ranking`](crates/ranking/README.md) | the Plackett–Luce fit of judgments with intervals, judge sets, components and warm starts, and next-set selection under three rules (used by Sinex) |
-| [`references`](crates/references/README.md) | the reference grammar (global and local forms), selectors, locators with their versioned canonicalizer and catalog patterns, URL patterns, the route catalog |
+| [`references`](crates/references/README.md) | the reference grammar (global and local forms), selectors, locators with their versioned canonicalizer and catalog patterns, URL patterns, the catalog of each product's kinds |
 | [`signals`](crates/signals/README.md) | the watch rule schema, evaluator, decision function and host policy, outcomes, follow, wait and backtest, and desktop notification state |
 | [`signal-delivery`](crates/signal-delivery/README.md) | the one task that shows notices on the desktop or sends them to the away command |
 | [`devkit`](crates/devkit/README.md), [`devkit-macros`](crates/devkit-macros) | the core of each product's `xtask`: runs and their history, changed-package selection, test databases and NATS, fixtures, bench, coverage, fuzz and VM runners |
@@ -54,28 +54,6 @@ development shell and local overrides.
 - An operator decision is stated in plain words with its date. Its source
   conversation stays private: no quotation, session identifier or locator
   appears in this repository. Everything unlabelled is the design.
-
-- Words the repository replaced live in
-  [`dev/plain-words.txt`](dev/plain-words.txt), one `word -> replacement`
-  per line. `cargo xtask check` fails on any tracked file that still uses one
-  (whole word, any case) and lists each `file:line`. A line containing
-  `plain-words: allow` is skipped, for a name an outside format fixes. A
-  line `exclude: <path>` skips one tracked generated file that cannot carry
-  that marker; the check fails if the path is no longer tracked.
-
-A product runs the same check on its own list from its xtask, with the
-devkit `runner` feature:
-
-```rust
-run.step("plain-words", |_| {
-    devkit::vocabulary::check(std::path::Path::new("."), "dev/plain-words.txt")
-})?;
-```
-
-`check(root, list)` reads `list` relative to `root`, checks the files
-`git ls-files` reports there except the list itself, and returns
-`Err` with the findings. Paths named by `exclude:` lines are not read.
-`parse` and `scan` are public for tests.
 
 ## Depending on this repository
 
