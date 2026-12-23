@@ -128,9 +128,14 @@ impl Checker<'_> {
             }
             TransformKind::Aggregate { aggregates } => {
                 let rows = self.begin_aggregates(scope);
-                for (index, aggregate) in aggregates.iter_mut().enumerate() {
+                for index in 0..aggregates.len() {
+                    let (earlier, rest) = aggregates.split_at_mut(index);
+                    let aggregate = &mut rest[0];
                     for argument in &mut aggregate.arguments {
                         self.expression(argument, &rows, Place::Column, at)?;
+                    }
+                    if let AggregateFunction::Share(condition) = &mut aggregate.function {
+                        self.condition(condition, &rows)?;
                     }
                     self.check_aggregate_arguments(
                         &rows,
@@ -138,7 +143,7 @@ impl Checker<'_> {
                         &aggregate.arguments,
                         at,
                     )?;
-                    self.add_aggregate(scope, &rows, aggregate, index);
+                    self.add_aggregate(scope, &rows, aggregate, earlier, at)?;
                 }
             }
             TransformKind::Limit { .. }
