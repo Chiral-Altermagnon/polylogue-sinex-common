@@ -11,12 +11,12 @@ Rust crates and development tooling shared by
 | [`git-identity`](crates/git-identity/README.md) | which Git repository a directory belongs to: root commits without shallow boundaries, the `origin` remote without credentials |
 | [`query-language`](crates/query-language/README.md) | the one grammar and spelling, the syntax tree's meaning, order relations, the fusion of ranked lists, query objects and their hash, time expressions, the logical day, cursors, the completer and the shared conformance cases |
 | [`command-surface`](crates/command-surface/README.md) | the `Operation` trait, the answer contract, failures with their exit and HTTP table, callers and computed authors, the MCP tool grouping, the seen mark, latency classes and deadlines, server-sent-event framing, the status format |
-| [`web-shell`](crates/web-shell/README.md) | the rendering model, visual tokens, the shared key table with card layers, palette, copy, page frame, custom elements, live fragments over one connection per browser, windowed lists, the timeline element and its series, and the seen-mark display rule |
+| [`web-shell`](crates/web-shell/README.md) | the rendering model, visual tokens, the shared key table, palette, copy, page frame and value states |
 | [`authored`](crates/authored/README.md) | the authored-record header, which revisions are current (the descendant rule), stale-base checks, atomic requests, uniqueness slots, order keys |
 | [`authored-generator`](crates/authored-generator/README.md) | generated revision and withdrawal histories for both products' conformance tests |
 | [`ranking`](crates/ranking/README.md) | the Plackett–Luce fit of judgments with intervals, judge sets and components, and next-set selection under three rules (used by Sinex) |
-| [`references`](crates/references/README.md) | the reference grammar (global and local forms), selectors, locators with their versioned canonicalizer and catalog patterns, URL patterns, the catalog of each product's kinds |
-| [`signals`](crates/signals/README.md) | the watch rule schema, evaluator, decision function and host policy, outcomes, follow, wait and backtest, and desktop notification state |
+| [`references`](crates/references/README.md) | the global form that names an object of either product, and the codec of a product's own stored forms |
+| [`signals`](crates/signals/README.md) | the watch rule schema, evaluator, decision function and host policy, outcomes, follow and wait, and desktop notification state |
 | [`signal-delivery`](crates/signal-delivery/README.md) | the one task that shows notices on the desktop or sends them to the away command |
 | [`devkit`](crates/devkit/README.md), [`devkit-macros`](crates/devkit-macros) | the core of each product's `xtask`: runs and their history, changed-package selection, test databases and NATS, fixtures, bench, coverage, fuzz and VM runners |
 
@@ -28,8 +28,7 @@ the shared mechanics.
 ## What is shared
 
 Code lives here only where the two products' mechanics are identical: storing
-bytes, the query language's grammar and meaning, how things are referenced
-and addressed, how operations travel and fail, the rules of authored records,
+bytes, the query language's grammar and meaning, how objects are referenced, how operations travel and fail, the rules of authored records,
 the web front end's shell, signal evaluation, and development runs. Shared
 signals also mean one budget for the operator's attention on a host.
 

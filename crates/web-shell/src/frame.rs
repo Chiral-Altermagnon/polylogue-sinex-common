@@ -1,8 +1,6 @@
 //! Product-neutral document frame. All content enters as escaped maud markup.
-use crate::feed::Feed;
 pub use crate::keys::KEYS;
-use crate::keys::Place;
-use crate::protocol::{Action, CopyForm, CopyTarget};
+use crate::protocol::{CopyForm, CopyTarget};
 use maud::{DOCTYPE, Markup, html};
 use std::borrow::Cow;
 
@@ -122,16 +120,11 @@ pub struct Frame<'a> {
     /// Existing operation route returning Completion[].
     pub completion_route: Option<&'a str>,
     pub navigation: &'a [Navigation<'a>],
-    pub actions: &'a [Action],
-    /// Existing operation view returning action HTML for selected references.
-    pub actions_route: Option<&'a str>,
     pub command: Cow<'a, str>,
     /// The MCP tool call that reproduces the page, where its operation has
     /// an MCP surface.
     pub tool_call: Option<Cow<'a, str>>,
     pub result_handle: Option<&'a str>,
-    /// What the page follows live; lanes and other fragments render their own.
-    pub feeds: &'a [Feed<'a>],
     /// The notices view (`/notices`), reached with `g n`.
     pub notices: Option<&'a str>,
     pub counterpart: Option<Counterpart<'a>>,
@@ -149,12 +142,9 @@ impl<'a> Frame<'a> {
             query_route,
             completion_route: None,
             navigation: &[],
-            actions: &[],
-            actions_route: None,
             command: Cow::Borrowed(command),
             tool_call: None,
             result_handle: None,
-            feeds: &[],
             notices: None,
             counterpart: None,
             status: html! {},
@@ -189,7 +179,7 @@ impl<'a> Frame<'a> {
                     link rel="stylesheet" href="/assets/theme.css";
                     script type="module" src="/assets/shell.js" {}
                 }
-                body data-density=(match self.preferences.density { Density::Comfortable => "comfortable", Density::Compact => "compact", Density::Dense => "dense" }) data-product=(self.product.class()) data-actions-route=[self.actions_route] {
+                body data-density=(match self.preferences.density { Density::Comfortable => "comfortable", Density::Compact => "compact", Density::Dense => "dense" }) data-product=(self.product.class()) {
                     a class="skip" href="#main" { "Skip to content" }
                     header class="header" {
                         a class="wordmark" href="/" { (self.product.name()) }
@@ -223,10 +213,8 @@ impl<'a> Frame<'a> {
                     details id="key-help" {
                         summary { "Keyboard help" }
                         label { input type="checkbox" data-shortcuts="" checked[self.preferences.shortcuts]; " Single-character shortcuts" }
-                        dl { @for binding in KEYS { dt { kbd { (binding.web_key()) } } dd { (binding.label) @if binding.place == Place::Timeline { " (timeline)" } } } }
-                        p { "Inside an entered card, the keys shown on its buttons come first." }
+                        dl { @for binding in KEYS { dt { kbd { (binding.web_key()) } } dd { (binding.label) } } }
                     }
-                    @for feed in self.feeds { (feed.render()) }
                     div class="status-strip" role="status" {
                         (self.status)
                         span class="keys" {
@@ -239,7 +227,6 @@ impl<'a> Frame<'a> {
                         h2 id="palette-title" { "Actions" }
                         label for="palette-query" { "Filter actions" }
                         input id="palette-query" type="search";
-                        div id="palette-actions" data-palette-actions="" { @for action in self.actions { (action.render()) } }
                         @for item in self.navigation { a href=(item.href) data-palette-navigation="" { (item.label) " · g " (item.key) } }
                         button type="button" data-close-dialog="" { "Close (Esc)" }
                     }

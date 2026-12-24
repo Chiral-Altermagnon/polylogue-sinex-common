@@ -1,10 +1,9 @@
-use command_surface::Availability;
 use http::{Method, Request as HttpRequest, Response, StatusCode};
-use web_shell::protocol::{Action, CopyForm, CopyTarget};
-use web_shell::{FragmentUpdate, Frame, Product, ValueState, html, value_cell};
+use web_shell::protocol::{CopyForm, CopyTarget};
+use web_shell::{Frame, Product, ValueState, html, value_cell};
 
 #[test]
-fn live_fragment_equals_reload() {
+fn captured_text_enters_a_page_escaped() {
     struct Answer {
         text: String,
     }
@@ -12,15 +11,10 @@ fn live_fragment_equals_reload() {
         text: "<script>captured text</script>".into(),
     };
     let view = |answer: &Answer| html! { article id="row" data-row="" { (answer.text) } };
-    let fragment = FragmentUpdate::replace("rows", &answer, &view);
-    let FragmentUpdate::Replace { html: fragment, .. } = fragment else {
-        unreachable!()
-    };
     let page = Frame::new(Product::Polylogue, "Reader", "/find", "app read row")
         .render(&answer, &view)
         .into_string();
-    assert!(page.contains(&fragment));
-    assert!(fragment.contains("&lt;script&gt;"));
+    assert!(page.contains("&lt;script&gt;captured text"));
     assert!(!page.contains("<script>captured"));
     assert!(!page.contains(" style="));
     assert!(!page.contains("<script>"));
@@ -138,7 +132,6 @@ fn csp_on_every_route() {
         for path in [
             "/assets/tokens.css",
             "/assets/shell.js",
-            "/assets/feed-worker.js",
             "/assets/shell.css",
             "/assets/fonts/IBMPlexSans-Regular.woff2",
             "/assets/fonts/IBMPlexMono-Regular.woff2",
@@ -189,18 +182,6 @@ fn assets_validate_cache_and_font_identity() {
     let response = web_shell::assets::serve(&conditional);
     assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
     assert!(response.body().is_empty());
-    let worker = web_shell::assets::serve(
-        &HttpRequest::builder()
-            .uri("/assets/feed-worker.js")
-            .body(())
-            .unwrap(),
-    );
-    assert_eq!(worker.status(), StatusCode::OK);
-    assert_eq!(
-        worker.headers()["content-type"],
-        "text/javascript; charset=utf-8"
-    );
-    assert!(!worker.body().is_empty());
     // Every face the token stylesheet declares is served.
     let tokens = web_shell::assets::serve(
         &HttpRequest::builder()
@@ -230,33 +211,6 @@ fn assets_validate_cache_and_font_identity() {
         assert_eq!(&font.body()[..4], b"wOF2");
         assert_eq!(font.headers()["content-type"], "font/woff2");
     }
-}
-
-fn action(write: bool, availability: Availability) -> Action {
-    Action {
-        operation: "read".into(),
-        label: "Read selected row".into(),
-        cli: "app read".into(),
-        key: None,
-        route: "/v1/read".into(),
-        write,
-        availability,
-        request: r#"{"operation":"read"}"#.into(),
-        href: (!write).then(|| "/v1/read?ref=row".into()),
-    }
-}
-#[test]
-fn actions_are_operation_requests_and_keep_unavailable_reasons() {
-    let disabled = Availability::Disabled {
-        reason: "source unavailable".into(),
-    };
-    let markup = action(true, disabled).render().into_string();
-    assert!(markup.contains("method=\"post\""));
-    assert!(markup.contains("name=\"request\""));
-    assert!(markup.contains("disabled"));
-    assert!(markup.contains("source unavailable"));
-    let read = action(false, Availability::Enabled).render().into_string();
-    assert!(read.contains("href=\"/v1/read?ref=row\""));
 }
 
 #[test]
@@ -324,14 +278,6 @@ fn palette_accent_checked_for_its_own_product() {
         "{polylogue}"
     );
     assert!(!polylogue.contains("--accent-sinex"), "{polylogue}");
-}
-
-#[test]
-fn resume_reload_matches_browser_fixture() {
-    let resume = command_surface::Resume::<serde_json::Value>::Reload {
-        reason: "position no longer retained".into(),
-    };
-    assert_eq!(resume.encode().unwrap(), include_str!("reload.sse"));
 }
 
 #[test]
