@@ -18,7 +18,7 @@ pub const LINTS: &[&str] = &[
     "-Dclippy::dbg_macro",
 ];
 
-const RESULT_ENV: &str = "DEVKIT_RUN_RESULT";
+pub(crate) const RESULT_ENV: &str = "DEVKIT_RUN_RESULT";
 /// Set by a merge check: every test step selects the tests affected since
 /// the merge base with this commit, as `--base` does.
 const TEST_BASE_ENV: &str = "DEVKIT_TEST_BASE";
@@ -88,6 +88,31 @@ impl From<&str> for Failed {
     }
 }
 
+/// Where a failed test had already failed without this run's change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BaseFailure {
+    pub run: i64,
+    pub commit: String,
+    /// How many default-branch commits before the change's base that was.
+    pub behind: usize,
+}
+
+impl fmt::Display for BaseFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let commit = self.commit.get(..10).unwrap_or(&self.commit);
+        write!(f, "already failed at {commit}, ")?;
+        match self.behind {
+            0 => write!(f, "this change's base")?,
+            1 => write!(f, "1 commit before this change's base")?,
+            n => write!(f, "{n} commits before this change's base")?,
+        }
+        write!(f, ", in run {}", self.run)
+    }
+}
+
+/// Failed tests, by binary and name, that the base has too.
+pub(crate) type BaseFailures = std::collections::BTreeMap<(String, String), BaseFailure>;
+
 /// One timed step of a run.
 #[derive(Debug, Clone)]
 pub struct Stage {
@@ -104,6 +129,8 @@ pub(crate) struct Build {
     pub fresh: usize,
     /// `[package, target, kind, is_test]` of each unit that was not fresh.
     pub rebuilt: Vec<Value>,
+    /// How long after the command started the compiler reported its first error.
+    pub first_error: Option<Duration>,
 }
 
 impl Build {
@@ -131,6 +158,28 @@ pub struct Diagnostic {
     pub line: Option<u32>,
     /// The rendered message without terminal colours.
     pub text: String,
+}
+
+/// Messages of the kernel, the linker and the allocator, not of the code.
+pub(crate) fn exhausted(text: &str) -> Option<&'static str> {
+    [
+        ("No space left on device", "a disk or tmpfs is full"),
+        ("Disk quota exceeded", "a disk quota is exhausted"),
+        ("Cannot allocate memory", "memory could not be allocated"),
+        ("Too many open files", "the open file limit was reached"),
+        (
+            "Resource temporarily unavailable",
+            "a process or memory limit was reached",
+        ),
+        ("(signal: 9, SIGKILL: kill)", "a build process was killed"),
+        (
+            "(signal: 7, SIGBUS",
+            "a mapped file could not be read, often because its disk is full",
+        ),
+    ]
+    .into_iter()
+    .find(|(needle, _)| text.contains(needle))
+    .map(|(_, meaning)| meaning)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -839,6 +888,7 @@ impl Run {
         mut build_finished: Option<&mut Option<Instant>>,
         progress: &std::sync::mpsc::SyncSender<Option<String>>,
     ) -> Result {
+        let began = Instant::now();
         let mut stderr = io::stderr();
         for line in (&mut output).lines() {
             let line = line.map_err(|e| e.to_string())?;
@@ -873,6 +923,11 @@ impl Run {
                     stderr
                         .write_all(rendered.as_bytes())
                         .map_err(|e| e.to_string())?;
+                    if found.as_ref().is_some_and(|d| d.level == "error")
+                        && let Some(build) = self.builds.last_mut()
+                    {
+                        build.first_error.get_or_insert_with(|| began.elapsed());
+                    }
                     self.diagnostics.extend(found);
                 }
                 "build-finished" => {
@@ -937,11 +992,14 @@ impl Run {
         #[cfg(not(feature = "history"))]
         let median: Option<f64> = None;
         let id = self.finish_history(elapsed);
-        eprintln!("{}", self.summary(elapsed, id));
-        let first = self
-            .tests
-            .iter()
-            .find(|t| t.status == TestStatus::Failed)
+        let known = self.failed_on_base(id);
+        eprintln!("{}", self.summary(elapsed, id, &known));
+        // A failure this change may have caused, before one the base has too.
+        let is_new = |t: &&TestOutcome| !known.contains_key(&(t.binary.clone(), t.name.clone()));
+        let failed = || self.tests.iter().filter(|t| t.status == TestStatus::Failed);
+        let first = failed()
+            .find(is_new)
+            .or_else(|| failed().next())
             .map(|t| format!("{} {}", t.binary, t.name))
             .or_else(|| {
                 self.diagnostics
@@ -978,6 +1036,23 @@ impl Run {
         } else {
             ExitCode::SUCCESS
         }
+    }
+
+    /// The failed tests that already failed at the commit this change starts
+    /// from, as far as earlier runs recorded.
+    fn failed_on_base(&self, _id: Option<i64>) -> BaseFailures {
+        #[cfg(feature = "history")]
+        if let Some(id) = _id
+            && self.tests.iter().any(|t| t.status == TestStatus::Failed)
+        {
+            let known = crate::history::Store::open()
+                .and_then(|store| store.failed_on_base(id, &self.root));
+            match known {
+                Ok(known) => return known,
+                Err(error) => eprintln!("devkit: could not compare with the base: {error}"),
+            }
+        }
+        BaseFailures::new()
     }
 
     fn finish_history(&mut self, _elapsed: Duration) -> Option<i64> {
@@ -1027,6 +1102,20 @@ impl Run {
         self.tests.iter().filter(|t| t.status == status).count()
     }
 
+    /// What the machine did to stop a step, which says nothing about the code.
+    fn machine_fault(&self) -> Option<&str> {
+        let failure = self.failure.as_deref()?;
+        if self.stalled || failure.contains("exited with signal: ") {
+            return Some(failure);
+        }
+        exhausted(failure).or_else(|| {
+            self.diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.level == "error")
+                .find_map(|diagnostic| exhausted(&diagnostic.text))
+        })
+    }
+
     fn result_json(&self, run_id: Option<i64>) -> Value {
         let tree = &self.tree;
         let clean =
@@ -1059,12 +1148,14 @@ impl Run {
             "command": self.command,
             "args": self.args,
             "tests": tests,
+            "compiler_errors": self.errors(),
+            "machine_fault": self.machine_fault(),
             "status": self.status(),
             "run_id": run_id,
         })
     }
 
-    fn summary(&self, elapsed: Duration, id: Option<i64>) -> String {
+    fn summary(&self, elapsed: Duration, id: Option<i64>, known: &BaseFailures) -> String {
         let errors = self
             .diagnostics
             .iter()
@@ -1110,14 +1201,26 @@ impl Run {
         }
         if errors + warnings > 0 {
             out += &format!("\n  diagnostics: {errors} errors, {warnings} warnings");
+            if let Some(after) = self.builds.iter().find_map(|build| build.first_error) {
+                out += &format!(", first error after {}", seconds(after));
+            }
         }
         if !self.builds.is_empty() {
             let rebuilt: usize = self.builds.iter().map(|build| build.rebuilt.len()).sum();
             let fresh: usize = self.builds.iter().map(|build| build.fresh).sum();
             out += &format!("\n  Cargo units: {rebuilt} compiled, {fresh} fresh");
         }
-        for test in self.tests.iter().filter(|t| t.status == TestStatus::Failed) {
+        let (old, new): (Vec<_>, Vec<_>) = self
+            .tests
+            .iter()
+            .filter(|t| t.status == TestStatus::Failed)
+            .map(|t| (t, known.get(&(t.binary.clone(), t.name.clone()))))
+            .partition(|(_, before)| before.is_some());
+        for (test, before) in new.into_iter().chain(old) {
             out += &format!("\n  failed: {} {}", test.binary, test.name);
+            if let Some(before) = before {
+                out += &format!(" ({before})");
+            }
         }
         if let Some(failure) = &self.failure {
             out += &format!("\n  {failure}");
@@ -1331,11 +1434,10 @@ pub(crate) fn strip_ansi(text: &str) -> String {
 
 /// Owns only its exclusive child, never the inherited job scratch parent,
 /// which the job runner removes after the job, even one killed before Drop.
+/// The path is the directory's own, never an alias through a link: code under
+/// test may refuse links, and does.
 pub(crate) struct RunTemp {
     directory: PathBuf,
-    visible: PathBuf,
-    // Linux socket paths can use this short directory view while the run lives.
-    _socket_root: Option<fs::File>,
 }
 
 impl RunTemp {
@@ -1374,33 +1476,7 @@ impl RunTemp {
                 builder.mode(0o700);
             }
             match builder.create(&path) {
-                Ok(()) => {
-                    let mut temp = Self {
-                        directory: path.clone(),
-                        visible: path,
-                        _socket_root: None,
-                    };
-                    #[cfg(target_os = "linux")]
-                    if temp.visible.as_os_str().len() > 40 {
-                        use std::os::fd::AsRawFd;
-                        let directory = fs::File::open(&temp.directory).map_err(|error| {
-                            format!("test scratch {}: {error}", temp.directory.display())
-                        })?;
-                        let visible = PathBuf::from(format!(
-                            "/proc/{}/fd/{}",
-                            process::id(),
-                            directory.as_raw_fd()
-                        ));
-                        if !visible.is_dir() {
-                            return Err(
-                                "short test socket path is unavailable through /proc".into()
-                            );
-                        }
-                        temp.visible = visible;
-                        temp._socket_root = Some(directory);
-                    }
-                    return Ok(temp);
-                }
+                Ok(()) => return Ok(Self { directory: path }),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(format!("{}: {error}", path.display()).into()),
             }
@@ -1408,7 +1484,7 @@ impl RunTemp {
     }
 
     pub(crate) fn path(&self) -> &Path {
-        &self.visible
+        &self.directory
     }
 }
 

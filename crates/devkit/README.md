@@ -21,6 +21,9 @@ and process helpers available without the run recorder or source parser.
 The `runner` feature adds `Run`, result/diagnostic types, changed-test
 selection and local dependency linking. `history` includes `runner`; the
 default `cli` feature includes history, and `bench` includes history too.
+`serve` adds the source watcher and restarts of a development stack.
+`user_manager` asks the systemd user manager and reads its answers without any
+feature. Units, limits and the fallback without a manager stay with callers.
 Products opt into CLI or runner features in their xtask dependency.
 `cargo xtask check` compiles fixture-only, service-fixture and runner builds
 separately before checking and testing every feature together.
@@ -116,28 +119,38 @@ passes explicit package selectors through to Cargo.
 
 ## Local dependency links
 
-`devkit::local_link::LocalLink` builds several Cargo workspaces against one
-checkout of a Git dependency. The product supplies the repository URL, patch
-path, and each workspace's existing lock and original-backup paths.
+`devkit::local_link::LocalLink` builds a Cargo workspace against a local
+checkout of a Git dependency. `devkit::cli::CommonLink` is the
+`link-common [CHECKOUT]` and `unlink-common` pair for polylogue-sinex-common,
+which a product's xtask flattens and passes to `devkit::cli::common_link`.
+The checkout defaults to `$POLYLOGUE_SINEX_COMMON`, else
+`../polylogue-sinex-common`.
 
-`devkit::cli::CommonLink` is the `link-common [CHECKOUT]` and `unlink-common`
-pair for polylogue-sinex-common, which a product's xtask flattens and passes
-to `devkit::cli::common_link(command, extra_locks)`. The checkout defaults to
-`$POLYLOGUE_SINEX_COMMON`, else `../polylogue-sinex-common`; the patch is
-`COMMON_PATCH_FILE`. `extra_locks` names further workspaces' locks (Polylogue:
-`fuzz/Cargo.lock`), each linked when it exists or a link left its backup.
+A link is `COMMON_PATCH_FILE` (`.cargo/local.toml`): Cargo configuration that
+patches the shared crates the workspace uses to the checkout and sets
+`resolver.lockfile-path` (Cargo 1.97) to a lock of its own under
+`.cargo/common-link/`. Git ignores both, and no tracked file changes, so
+`Cargo.lock` can be committed while linked. The product's
+`.cargo/config.toml` includes the file optionally and its `.gitignore` names
+it.
 
-`link(checkout)` discovers the shared crates, writes the Cargo patch, keeps
-the original locks and resolves every workspace. A crate still resolving to
-Git is an error, including Cargo falling back to Git when the checkout's
-version does not satisfy a workspace. Successful relinks keep the same
-original backups. `unlink()` restores those locks, removes the patch and
-backups. Linking happens only when the product CLI requests it.
+`link(checkout)` resolves the workspace beside whatever is in force and
+replaces it by one rename. An error or a killed process leaves builds as they
+were. A crate still resolving to Git is an error, including when the
+checkout's version does not satisfy the workspace. The new lock starts from
+`Cargo.lock`; link again after that changes. `unlink()` removes the link.
 
-Both operations restore the preceding file contents on a returned error,
-including the preceding active link and any absent files. A rollback failure
-is included in the error. Process termination can interrupt the operation;
-the original-lock backups remain available for unlinking.
+Everything built in a linked checkout uses the link, and the shared crates
+are read as they are at each build. Link in a worktree nobody else builds
+in, against a checkout nobody edits meanwhile. AgentCTL snapshots do not
+carry the link. While linked, `--changed` also compares the checkout with the
+commit `Cargo.lock` pins and selects the members that use a changed shared
+crate, directly or through another shared crate, with their dependents.
+`xtask changed --explain` names them and the crates. Changes to the shared
+crates' own tests or prose select nothing. The whole workspace is selected
+when the reach is unknown: the checkout lacks the pinned commit, its manifests,
+lock or another workspace setting changed, or a package outside the workspace
+uses the crate.
 
 ## Changed-package selection
 
@@ -168,21 +181,30 @@ Each changed file selects by the narrowest rule that holds for it:
 
 - `Cargo.toml`, `Cargo.lock`, `flake.nix`, `flake.lock`, `.config/` and
   `.cargo/` select the workspace.
-- A file a package declares as read by some of its tests selects those
-  tests by name:
+- Markdown outside packages, and hosted workflows under `.github/`, select
+  the tests that read them, and nothing when there are none. Any other file
+  outside packages selects the workspace, unless a package declares which of
+  its tests read it:
 
   ```toml
   [package.metadata.devkit.read-by-tests]
-  "../../README.md" = ["readme_examples_run"]
+  "../../examples/cases" = ["every_case_gives_its_facts"]
   ```
 
-  Paths are relative to the package directory. A directory matches all
-  descendants by path component, including new and deleted files. Names
-  match as nextest's `test(name)`. After running all test targets in the
-  selected packages, `Workspace::check_input_readers` checks every declared
-  name against the package's reported tests, including filtered cases.
-- Other Markdown outside packages and hosted workflows under `.github/`
-  select nothing; any other file outside packages selects the workspace.
+  Paths are relative to the package directory, and a directory matches
+  everything below it. Names match as nextest's `test(name)`. After running
+  all test targets in the selected packages, `Workspace::check_input_readers`
+  checks every declared name against the package's reported tests, including
+  filtered cases.
+- A file outside a package is read by it when a string literal in its Rust
+  sources leads there through `..`, from the source file (`include_str!`) or
+  from the package directory (`CARGO_MANIFEST_DIR`). A directory stands for
+  everything below it, new and deleted files included. A literal inside a
+  test selects that test, one in a private item of a test file that file's
+  tests, one in shared test source the package's tests, and one in production
+  source the package and its reverse dependencies. This also holds for a file
+  inside another package. A path joined from separate pieces, or the
+  workspace directory alone, is not recognised; declare such a reader.
 - A Cargo-declared integration-test file selects that package's test binary.
 - A change confined to test functions selects those tests within their
   package: every changed line must be inside a test in both versions, and
@@ -206,7 +228,8 @@ packages it reaches, the known tests, and what the build and the tests took in
 earlier passed runs on this host and toolchain that built the same packages.
 Estimates name their runs and are unknown without any. `--json` prints the
 same, with stable rule names: `workspace-setting`, `outside-packages`,
-`no-tests`, `read-by-tests`, `test-binary`, `test-functions`, `test-source`,
+`no-tests`, `read-by-tests`, `read-by-test-source`, `read-by-source`,
+`test-binary`, `test-functions`, `test-source`,
 `package` and `covered` (an earlier file selected that package already). Once
 a file selects the workspace the rest are not examined. `Workspace::plan`
 returns this with the selection; `affected` returns the selection alone.
@@ -225,8 +248,10 @@ Run `cargo xtask land NUMBER` to check and land one ready pull request.
 `--verify NUMBER` checks a head (including a draft) and posts its status
 without merging. `--dry-run` builds the proposal without checks or writes
 to GitHub. `--queue` takes up to eight ready same-repository changes,
-oldest first. `--once` stops after one cycle. A Git directory lock keeps
-two controllers from landing in the same checkout. After a confirmed advance
+oldest first. `--once` stops after one cycle. A lock beside the history database
+excludes concurrent controllers for the same repository across local clones
+of one host. `--verify` and `--dry-run` merge nothing and do not take it.
+After a confirmed advance
 the queue immediately reads the next batch, even when an earlier group
 failed. Without progress it waits one minute. Transient connection and
 gateway errors on reads get two retries with backoff. They never count
@@ -245,9 +270,11 @@ run on the default branch on a schedule and are fixed forward.
 
 AgentCTL signs successful results on the host and verifies the signature
 before returning or reusing one. Devkit requires a normal exit and
-matching project, commit and tree. It posts `local-check` with the signed
+matching project, commit, tree and merge base. It posts `local-check` with the signed
 result’s digest on each pull request head just before merging it. The
-description names the checked commit, which for a batch is its local tip.
+description pairs the signed digest with a BLAKE3 hash of the scope, including
+the original base, ordered heads, position, expected parent, staged tree
+and checked commit. The controller confirms the current status after posting.
 The queue never reads this status as proof. Private keys, reports and test output stay on
 the host.
 
@@ -272,18 +299,73 @@ command from a failure comment to check the original commit again without
 publishing or merging. `JOB` pairs the task number with a stable job ID
 (`TASK_NUMBER/JOB_ID`) so a reused number cannot select another commit.
 
-The queue never joins independent passes. It merges the members of the
-passing group one at a time, oldest first, through GitHub's squash merge.
-Each pull request is recorded as merged, and its commit keeps the title,
-description, author and co-authors. The server enforces the branch
-protection and the exact head. After each merge the queue confirms the
-landed parent and tree against the checked chain, so the last commit has
-the tested tree. For a few seconds in between, the default branch holds a
-prefix of the group that was not tested by itself. If a head or the base
-changes, the rest waits for the next cycle. GitHub can refuse a merge while
-it recomputes mergeability, and only that definite refusal is asked again.
-After a lost reply the queue looks for the merge instead of repeating it.
-Unconfirmed publication stops the controller.
+The queue uses GitHub squash merges, oldest first. Put mutually dependent
+changes in one PR. Before the first merge, one AgentCTL job checks
+each intermediate tree in order in a private clone, reusing one Cargo target.
+It runs the product’s `xtask compile --tests` on affected packages, including
+dependents, or on the workspace when selection is broad or empty. This adds
+up to N−1 type checks for N requests. When a prefix fails, with or without a
+compiler error, the same job compiles the tree before it and then that prefix
+again. Only if the first passes and the second fails again does the queue stop
+the batch before publication, name the addition on its PR and restage the
+other requests for a new combined check. If the tree before it fails too,
+nobody is blamed: that prefix stays unchecked, which its record in `landings`
+says (`prefix_checked`), and the job goes on with the later ones, so a fix for
+a broken default branch can land. A failure the machine caused (a killed
+process, a full disk, exhausted memory or handles) is an interruption. An
+interrupted prefix job gets one retry. A second interruption stops the
+controller. The prefix job is recorded separately from the signed combined
+check.
+
+The controller checkout owns one persistent Cargo target under
+`$CARGO_TARGET_DIR/prefixes` (or `target/prefixes`). It is shared across
+cycles, isolated from the verification slot’s ordinary builds and retired
+with the controller checkout’s managed target. Each job owns a disposable
+clone in scratch.
+
+A refusal can leave a type-checked prefix public until a later cycle lands
+the rest. Only the combined tree passed the merge gate. Type checking
+includes test code but does not link or run it. A prefix can therefore
+fail at runtime, fail to link or fail a test. As with other failures
+discovered by scheduled checks on the default branch, fix these forward.
+
+The queue requires two words with letters and supplies the squash subject.
+It skips PRs with auto-merge enabled and explains why on the PR.
+GitHub supplies the body and authorship. The controller rechecks protection,
+the head, title and base before requesting each merge. GitHub enforces the
+head but offers no expected-base argument for this request. Use a single
+publisher. A competing push inside the request can only be detected afterward.
+A refusal, unexpected result or change of base stops publication. The next
+cycle stages open changes on the observed tip, those GitHub refused before
+last, after a pause of five seconds. A head that GitHub called not mergeable
+three times, although it had computed that it merges, is named on its PR and
+left out until a new head is pushed. A base modified meanwhile, a mergeability
+still being computed and a rule of the repository never count against a
+change. The continuous queue counts refusals by reason and stops after three
+consecutive refused batches in which nothing landed and nothing was set aside.
+It never retries a PUT in place. When nothing is ready it reads the default
+branch again, reports a rename and goes on with the new name.
+
+The devkit history database records each merge attempt in `landings`.
+`intent` holds the scope, title, source commits, parents, authors, author
+dates, committers, controller and check job identities and digests.
+A missing `controller_job` marks an older record. A null value means the
+controller ran outside AgentCTL. A pending row precedes the success status.
+After every request, refused or not, the queue reads the PR again for up to
+seven seconds. If it has not merged, the queue marks its own success pending
+again and leaves the attempt open, with an empty `outcome`. Each cycle looks
+at every open attempt until the PR has landed (`merged`), or was closed, or
+was not seen to land in seven days (`not landed`), even if it can no longer
+be read. A landing with another head, or
+one recorded for another attempt, is `not landed` for this one. `mismatch`
+marks a landing that differs from what was checked. It stops the batch that
+made the request. Found later, it is reported and the queue goes on.
+The queue also reports recorded co-authors that the landed message lacks.
+`observation` includes the parent, tree, commit, actual subject, authorship,
+reviews and GitHub signature verdict. Use GitHub’s `merged_at` for integration
+time. The observed ref and `observed_ms` describe a separate local read,
+possibly after restart. `recorded_ms` dates the journal update. Neither the
+local staging date nor PR closure establishes publication time.
 
 ## Diagnosis
 
@@ -301,8 +383,8 @@ object:
 | `stage`, `cause`, `details` | the stage that failed or was reached, and what is known about it |
 | `missing` | what the run did not record and who may know it |
 | `next` | commands with their purpose, the first one first |
-| `failed_tests`, `flaky_tests`, `errors` | each failed test with the excerpt that says why and runs at other commits it also failed in; each compiler error |
-| `stages`, `builds`, `selection` | durations; Cargo's fresh and compiled units; what each test step was asked to run, what each package then ran, and selected packages that ran nothing |
+| `failed_tests`, `flaky_tests`, `errors` | each failed test with the excerpt that says why, runs at other commits it also failed in, and in `failed_on_base` the nearest default-branch commit where it had already failed; each compiler error |
+| `stages`, `builds`, `selection` | durations; Cargo's fresh and compiled units and `first_error_ms`, the time to the first compiler error; what each test step was asked to run, what each package then ran, and selected packages that ran nothing |
 
 A signal the process can observe is recorded as `cancelled` with the stage it
 hit. After a SIGKILL or a restart only the last stage begun is known; the job
@@ -393,8 +475,10 @@ wraps a database and a connection.
 `Nextest { tmpfs: true, .. }` gives the tests a `TMPDIR` of their own: a child
 of `DEVKIT_SCRATCH` when the job runner supplies one (and removes it after the
 job, even a killed one), otherwise a child of `/dev/shm`. Tests of real
-filesystem durability use `TEST_DURABLE_TMPDIR`. Nextest 0.9.143 or newer is
-required.
+filesystem durability use `TEST_DURABLE_TMPDIR`. `TMPDIR` is the directory's own
+path, not a link, because code under test may refuse links. A Unix socket's path
+holds at most 107 bytes, so a job runner should supply a short `DEVKIT_SCRATCH`,
+such as a private `/dev/shm`. Nextest 0.9.143 or newer is required.
 
 `devkit::wait::until(what, ready)` blocks until `ready` holds. Every
 wait fails after one shared deadline, 30 seconds times `DEVKIT_WAIT_SCALE` when set (a
@@ -436,6 +520,12 @@ starts an isolated cluster from the current development shell instead and
 verifies the same requirements before returning it. A missing extension in
 that shell fails by name before schema bootstrap. Further server settings
 apply to newly started clusters.
+
+`Server::open` starts a cluster whose files are in a directory the caller
+names, for a development stack whose data should outlive it. It creates the
+cluster when the directory is absent, keeps fsync on, and stops the server
+without removing the files. PostgreSQL refuses a second server on them. It
+does not run as root. `nats::Server::open` does the same for JetStream's files.
 
 An owned cluster runs PostgreSQL as a direct child. Normal shutdown stops
 and waits for that child, so a container whose init does not reap orphans
@@ -583,6 +673,15 @@ directory; the kernel releases it when the process exits. Source-content
 hashing (shared with schema hashes) detects additions, removals and edits
 while excluding build output. A product supplies service setup, executable
 arguments and a real readiness probe.
+
+With the `serve` feature, `devkit::serve::SourceWatch` watches the inputs of a
+build from before the first one and hashes them again only after a change
+notice, so saving a file unchanged rebuilds nothing. `devkit::serve::Stack`
+runs copies of the built programs. `replace` stops the running stack, starts
+the new build and, when that does not become ready, starts the previous one
+again and says why. A store the new build already changed may be unreadable to
+the previous one; the stack is then down until a build that starts, and the
+product reports it.
 
 ## What a product supplies
 

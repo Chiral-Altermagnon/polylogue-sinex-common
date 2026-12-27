@@ -11,10 +11,16 @@ pub enum Rule {
     WorkspaceSetting,
     /// A file no package owns and no narrower rule covers.
     OutsidePackages,
-    /// Prose and hosted workflows no test declares it reads.
+    /// Prose and hosted workflows no package's source names.
     NoTests,
-    /// Tests of a package that declare they read the file.
+    /// Tests of another package whose source names the file, or that it
+    /// declares read it.
     ReadByTests(String, BTreeSet<String>),
+    /// Another package's shared test source names the file: its own tests.
+    ReadByTestSource(String),
+    /// Another package's production source names the file: its tests and its
+    /// dependents'.
+    ReadBySource(String),
     /// A declared integration-test file: (package, binary).
     TestBinary(String, String),
     /// Only these test functions of the package changed.
@@ -23,6 +29,11 @@ pub enum Rule {
     TestSource(String),
     /// Any other file of a package: its tests and its dependents'.
     Package(String),
+    /// A package that uses these changed crates of a linked checkout: its
+    /// tests and its dependents'.
+    SharedCrates(String, BTreeSet<String>),
+    /// A linked checkout in which no crate that a package uses changed.
+    NoConsumer,
     /// An earlier file already selected this package with its dependents.
     Covered(String),
 }
@@ -30,7 +41,11 @@ pub enum Rule {
 impl Rule {
     pub(super) fn apply(&self, tests: &mut Tests) {
         match self {
-            Self::WorkspaceSetting | Self::OutsidePackages | Self::NoTests | Self::Covered(_) => {}
+            Self::WorkspaceSetting
+            | Self::OutsidePackages
+            | Self::NoTests
+            | Self::NoConsumer
+            | Self::Covered(_) => {}
             Self::ReadByTests(package, names) | Self::TestFunctions(package, names) => tests
                 .functions
                 .entry(package.clone())
@@ -39,10 +54,12 @@ impl Rule {
             Self::TestBinary(package, binary) => {
                 tests.binaries.insert((package.clone(), binary.clone()));
             }
-            Self::TestSource(package) => {
+            Self::TestSource(package) | Self::ReadByTestSource(package) => {
                 tests.packages.insert(package.clone());
             }
-            Self::Package(package) => {
+            Self::Package(package)
+            | Self::ReadBySource(package)
+            | Self::SharedCrates(package, _) => {
                 tests.with_dependents.insert(package.clone());
             }
         }
@@ -54,11 +71,15 @@ impl Rule {
             Self::WorkspaceSetting => "workspace-setting",
             Self::OutsidePackages => "outside-packages",
             Self::NoTests => "no-tests",
+            Self::NoConsumer => "no-consumer",
             Self::ReadByTests(..) => "read-by-tests",
+            Self::ReadByTestSource(_) => "read-by-test-source",
+            Self::ReadBySource(_) => "read-by-source",
             Self::TestBinary(..) => "test-binary",
             Self::TestFunctions(..) => "test-functions",
             Self::TestSource(_) => "test-source",
             Self::Package(_) => "package",
+            Self::SharedCrates(..) => "shared-crates",
             Self::Covered(_) => "covered",
         }
     }
@@ -66,12 +87,17 @@ impl Rule {
     /// The package the rule selects tests of, if it is one package's.
     pub fn package(&self) -> Option<&str> {
         match self {
-            Self::WorkspaceSetting | Self::OutsidePackages | Self::NoTests => None,
+            Self::WorkspaceSetting | Self::OutsidePackages | Self::NoTests | Self::NoConsumer => {
+                None
+            }
             Self::ReadByTests(package, _)
+            | Self::ReadByTestSource(package)
+            | Self::ReadBySource(package)
             | Self::TestBinary(package, _)
             | Self::TestFunctions(package, _)
             | Self::TestSource(package)
             | Self::Package(package)
+            | Self::SharedCrates(package, _)
             | Self::Covered(package) => Some(package),
         }
     }
@@ -82,8 +108,18 @@ impl Rule {
             Self::WorkspaceSetting => "every test: workspace setting".into(),
             Self::OutsidePackages => "every test: no package owns this file".into(),
             Self::NoTests => "no tests: prose or a hosted workflow no test reads".into(),
+            Self::NoConsumer => {
+                "no tests: no linked crate that a package uses differs from the pinned commit"
+                    .into()
+            }
             Self::ReadByTests(package, names) => {
                 format!("{package} tests that read it: {}", list(names))
+            }
+            Self::ReadByTestSource(package) => {
+                format!("tests of {package}: its shared test source reads it")
+            }
+            Self::ReadBySource(package) => {
+                format!("tests of {package} and its dependents: its source reads it")
             }
             Self::TestBinary(package, binary) => format!("test binary {package}::{binary}"),
             Self::TestFunctions(package, names) => {
@@ -93,6 +129,12 @@ impl Rule {
                 format!("tests of {package}: compiled only into its tests")
             }
             Self::Package(package) => format!("tests of {package} and its dependents"),
+            Self::SharedCrates(package, crates) => {
+                format!(
+                    "tests of {package} and its dependents: it uses {}",
+                    list(crates)
+                )
+            }
             Self::Covered(package) => {
                 format!("{package} and its dependents, already selected by an earlier file")
             }
@@ -105,6 +147,7 @@ impl Rule {
             Self::ReadByTests(_, names) | Self::TestFunctions(_, names) => {
                 value["tests"] = json!(names);
             }
+            Self::SharedCrates(_, crates) => value["crates"] = json!(crates),
             Self::TestBinary(_, binary) => value["binary"] = json!(binary),
             _ => {}
         }
@@ -113,7 +156,7 @@ impl Rule {
 }
 
 /// A changed file and the rules it selected by: one, or several when tests
-/// of other packages also declare they read it.
+/// of other packages also read it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileRules {
     pub path: String,

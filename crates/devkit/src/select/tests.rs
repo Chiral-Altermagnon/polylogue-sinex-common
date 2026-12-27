@@ -16,6 +16,7 @@ fn package(name: &str, directory: &str, dependencies: &[&str]) -> Package {
         roots: vec![PathBuf::from(directory).join("src/lib.rs")],
         dependencies: dependencies.iter().map(|d| (*d).to_owned()).collect(),
         read_by_tests: vec![],
+        git_dependencies: BTreeSet::new(),
     }
 }
 
@@ -30,7 +31,7 @@ fn select(
     packages: &[Package],
     changed_tests: impl Fn(&str, &Package) -> Option<BTreeSet<String>>,
 ) -> Selection {
-    trace(root, files, packages, changed_tests).0
+    trace(root, files, packages, &BTreeMap::new(), changed_tests).0
 }
 
 fn narrowed(
@@ -307,7 +308,7 @@ fn explicit_filters_intersect_changes_and_test_arguments_stay_literal() {
     assert!(intersect_filter(&files(&["-E"]), "none()").is_err());
 }
 
-fn git_ok(root: &Path, args: &[&str]) {
+pub(super) fn git_ok(root: &Path, args: &[&str]) {
     git(root, args).unwrap();
 }
 
@@ -753,11 +754,14 @@ fn a_rerun_runs_only_the_failed_tests_and_builds_their_packages() {
 
 #[test]
 fn every_changed_file_names_the_rule_it_selected_by() {
-    let mut members = packages();
-    members[1].read_by_tests.push((
+    let members = packages();
+    let readers = BTreeMap::from([(
         PathBuf::from("/w/README.md"),
-        ["readme_examples_run".to_owned()].into(),
-    ));
+        vec![Rule::ReadByTests(
+            "store".into(),
+            ["readme_examples_run".to_owned()].into(),
+        )],
+    )]);
     let owner = members[0].clone();
     let source = |name: &str| {
         let directory = owner.directory.strip_prefix("/w").unwrap();
@@ -769,7 +773,7 @@ fn every_changed_file_names_the_rule_it_selected_by() {
         "README.md".to_owned(),
         "docs/guide.md".to_owned(),
     ];
-    let (selection, rules) = trace(Path::new("/w"), &changed, &members, no_functions);
+    let (selection, rules) = trace(Path::new("/w"), &changed, &members, &readers, no_functions);
     let names: Vec<(&str, Vec<&str>)> = rules
         .iter()
         .map(|file| {
@@ -800,6 +804,7 @@ fn every_changed_file_names_the_rule_it_selected_by() {
         Path::new("/w"),
         &files(&["docs/guide.md", "Cargo.lock"]),
         &members,
+        &readers,
         no_functions,
     );
     assert_eq!(selection, Selection::Workspace);

@@ -23,6 +23,8 @@ mod owner;
 mod run;
 #[cfg(feature = "runner")]
 pub mod select;
+#[cfg(feature = "serve")]
+pub mod serve;
 
 #[cfg(feature = "bench")]
 pub mod bench;
@@ -74,5 +76,6 @@ pub mod fuzz;
 pub mod process;
 pub mod wait;
 
+pub mod user_manager;
 #[cfg(feature = "cli")]
 pub mod vm;

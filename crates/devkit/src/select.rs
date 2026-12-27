@@ -3,18 +3,25 @@
 //! which named tests, and which packages must be built to run them.
 //!
 //! Each changed file selects by the narrowest rule that holds for it:
-//! workspace settings select everything; a declared file read by tests
-//! selects those tests; other Markdown outside packages selects nothing; any
-//! other file outside packages selects everything. Inside a package, a
+//! workspace settings select everything; a file that a package declares its
+//! tests read selects those tests; other Markdown outside packages selects
+//! nothing; any other file outside packages selects everything. Wherever a
+//! file is, it also selects the tests of other packages whose sources name it.
+//! Inside a package, a
 //! Cargo-declared integration-test file selects its binary; a change confined
 //! to test functions selects those tests; a change to test-only source (a
 //! module compiled only under `cfg(test)`, or a file under the package's
 //! `tests/` directory) selects the package's own tests; anything else selects
-//! the package and its reverse dependencies.
+//! the package and its reverse dependencies. While the shared crates are
+//! linked to a local checkout, a member that uses one that differs from the
+//! pinned commit is selected like a changed package.
 mod functions;
+mod linked;
 mod plan;
+mod readers;
 
-use crate::{Tree, junit::FailedTest};
+use crate::{Tree, junit::FailedTest, local_link::COMMON_PATCH_FILE};
+use linked::Linked;
 pub use plan::{FileRules, Plan, Rule};
 use serde_json::Value;
 use std::{
@@ -22,6 +29,9 @@ use std::{
     path::{Component, Path, PathBuf},
     process::Command,
 };
+
+/// What a change is compared with unless the caller names something else.
+const DEFAULT_BASE: &str = "origin/master";
 
 /// The tests a diff affects.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,9 +135,12 @@ struct Package {
     roots: Vec<PathBuf>,
     /// Workspace members this package depends on, of any dependency kind.
     dependencies: BTreeSet<String>,
-    /// Files outside Rust sources that named tests of this package read,
-    /// declared under `[package.metadata.devkit.read-by-tests]`.
+    /// Files outside the package, declared under
+    /// `[package.metadata.devkit.read-by-tests]`, that no other tests read
+    /// than these and those whose sources name the file.
     read_by_tests: Vec<(PathBuf, BTreeSet<String>)>,
+    /// Packages this one takes from Git repositories, of any dependency kind.
+    git_dependencies: BTreeSet<String>,
 }
 
 /// The workspace's members and their dependencies on each other.
@@ -145,6 +158,7 @@ pub struct Changes {
     base: String,
     merge_base: String,
     files: Vec<String>,
+    linked: Option<Linked>,
 }
 
 impl Changes {
@@ -171,27 +185,20 @@ impl Changes {
         .trim()
         .to_owned();
         let merge_base = git(&root, &["merge-base", head, &base])?.trim().to_owned();
-        let mut files = paths(&git(
-            &root,
-            &[
-                "diff",
-                "--no-renames",
-                "--name-only",
-                "-z",
-                &merge_base,
-                "--",
-            ],
-        )?);
-        files.extend(paths(&git(
-            &root,
-            &["ls-files", "--others", "--exclude-standard", "-z"],
-        )?));
+        let mut files = changed_since(&root, &merge_base)?;
+        // Git ignores a link to a local checkout of the shared crates, whose
+        // changes no path here names.
+        let linked = Linked::capture(&root)?;
+        if linked.is_some() {
+            files.push(COMMON_PATCH_FILE.into());
+        }
         let changes = Self {
             root,
             source: source.clone(),
             base,
             merge_base,
             files,
+            linked,
         };
         changes.verify_source()?;
         Ok(changes)
@@ -213,7 +220,7 @@ impl Changes {
         if Tree::observe(&self.root) != self.source {
             return Err("checkout changed while selecting affected checks".into());
         }
-        Ok(())
+        self.linked.as_ref().map_or(Ok(()), Linked::verify_source)
     }
 }
 
@@ -248,14 +255,21 @@ impl Workspace {
         if self.root != changes.root {
             return Err("changed paths belong to a different checkout".into());
         }
-        let (selection, files) = trace(
-            &self.root,
-            changes.files(),
-            &self.packages,
-            |file, package| {
-                functions::changed_tests(&self.root, changes.merge_base(), file, package)
-            },
-        );
+        let linked = changes
+            .linked
+            .as_ref()
+            .and_then(|linked| linked.consumers(&self.packages));
+        let mut names = changes.files().to_vec();
+        names.retain(|name| linked.is_none() || name != COMMON_PATCH_FILE);
+        let (mut selection, mut files) =
+            select_files(&self.root, &names, &self.packages, changes.merge_base())?;
+        if let (Some(linked), Selection::Tests(tests)) = (linked, &mut selection) {
+            for rule in &linked.rules {
+                rule.apply(tests);
+            }
+            tests.normalize();
+            files.push(linked);
+        }
         // proc-macro2 keeps the text of every file parsed on this thread. The
         // selection holds no spans, and the landing queue selects for hours.
         proc_macro2::extra::invalidate_current_thread_spans();
@@ -359,6 +373,33 @@ pub fn changed(root: &Path, base: &str) -> Result<Selection, String> {
     Workspace::read(root)?.changed(base)
 }
 
+/// What `files` select among `packages`, changed since `base`.
+fn select_files(
+    root: &Path,
+    files: &[String],
+    packages: &[Package],
+    base: &str,
+) -> Result<(Selection, Vec<FileRules>), String> {
+    let paths: Vec<PathBuf> = files.iter().map(|file| lexical(&root.join(file))).collect();
+    let readers = readers::of(root, packages, &paths)?;
+    Ok(trace(root, files, packages, &readers, |file, package| {
+        functions::changed_tests(root, base, file, package)
+    }))
+}
+
+/// The files of the working copy at `root` that differ from `commit`.
+fn changed_since(root: &Path, commit: &str) -> Result<Vec<String>, String> {
+    let mut files = paths(&git(
+        root,
+        &["diff", "--no-renames", "--name-only", "-z", commit, "--"],
+    )?);
+    files.extend(paths(&git(
+        root,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    )?));
+    Ok(files)
+}
+
 fn paths(output: &str) -> Vec<String> {
     output
         .split('\0')
@@ -384,6 +425,7 @@ fn lexical(path: &Path) -> PathBuf {
 }
 
 /// Selects the tests for `files`, with the rules each file selected by.
+/// `readers` holds the rules of packages that read a file outside them.
 /// `changed_tests` names the test functions a change to a package's Rust file
 /// is confined to, when it is. Once a file selects the workspace the others
 /// are not examined and have no entry.
@@ -391,6 +433,7 @@ fn trace(
     root: &Path,
     files: &[String],
     packages: &[Package],
+    readers: &BTreeMap<PathBuf, Vec<Rule>>,
     changed_tests: impl Fn(&str, &Package) -> Option<BTreeSet<String>>,
 ) -> (Selection, Vec<FileRules>) {
     // Workspace settings decide before any file is read.
@@ -421,6 +464,8 @@ fn trace(
                 }
             }
         }
+        let declared = !rules.is_empty();
+        rules.extend(readers.get(&path).into_iter().flatten().cloned());
         let owner = packages
             .iter()
             .filter(|p| path.starts_with(&p.directory))
@@ -428,7 +473,7 @@ fn trace(
         if let Some(package) = owner {
             let name = package.name.clone();
             // A production edit already covers every test in this package.
-            // Still check other packages' declared input readers above.
+            // Readers in other packages are already in `rules`.
             rules.push(if tests.with_dependents.contains(&name) {
                 Rule::Covered(name)
             } else if let Some((binary, _)) =
@@ -442,14 +487,18 @@ fn trace(
             } else {
                 Rule::Package(name)
             });
-        } else if rules.is_empty() {
+        } else if path.extension().is_some_and(|extension| extension == "md")
+            || path.starts_with(root.join(".github"))
+        {
             // Prose and hosted workflows change no local test's outcome
-            // unless a test declares it reads them.
-            if path.extension().is_some_and(|extension| extension == "md")
-                || path.starts_with(root.join(".github"))
-            {
+            // unless its package reads them.
+            if rules.is_empty() {
                 rules.push(Rule::NoTests);
-            } else {
+            }
+        } else {
+            // A script or a data file can matter where no source names it,
+            // unless a package declares who reads it.
+            if !declared {
                 return (
                     Selection::Workspace,
                     vec![FileRules::new(file, vec![Rule::OutsidePackages])],
@@ -697,6 +746,18 @@ fn packages(root: &Path) -> Result<Vec<Package>, String> {
                     ));
                 }
             };
+            let git_dependencies = p["dependencies"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|dependency| {
+                    dependency["source"]
+                        .as_str()
+                        .is_some_and(|source| source.starts_with("git+"))
+                })
+                .filter_map(|dependency| dependency["name"].as_str())
+                .map(str::to_owned)
+                .collect();
             Ok(Package {
                 name: name.to_owned(),
                 directory,
@@ -704,6 +765,7 @@ fn packages(root: &Path) -> Result<Vec<Package>, String> {
                 roots,
                 dependencies,
                 read_by_tests,
+                git_dependencies,
             })
         })
         .collect()
@@ -833,7 +895,7 @@ fn changed_args(
     default_base: Option<&str>,
 ) -> Result<Narrowed, String> {
     let mut enabled = default_base.is_some();
-    let mut base = default_base.unwrap_or("origin/master").to_owned();
+    let mut base = default_base.unwrap_or(DEFAULT_BASE).to_owned();
     let mut remaining = Vec::new();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -945,6 +1007,29 @@ fn intersect_filter(args: &[String], changed: &str) -> Result<Vec<String>, Strin
         result.extend(["-E".into(), changed.into()]);
     }
     Ok(result)
+}
+
+/// The tree and commit of the default branch's commits from where `head`
+/// left it, nearest first.
+#[cfg(feature = "history")]
+pub(crate) fn base_commits(root: &Path, head: &str) -> Result<Vec<(String, String)>, String> {
+    const COMMITS: &str = "--max-count=60";
+    let base = git(root, &["merge-base", head, DEFAULT_BASE])?;
+    let log = git(
+        root,
+        &[
+            "log",
+            "--first-parent",
+            COMMITS,
+            "--format=%T %H",
+            base.trim(),
+        ],
+    )?;
+    Ok(log
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .map(|(tree, commit)| (tree.to_owned(), commit.to_owned()))
+        .collect())
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<String, String> {

@@ -372,6 +372,20 @@ pub fn execute(project: &str, command: Command) -> ExitCode {
         Command::Reproduce { job } => std::env::set_current_dir(&root)
             .map_err(|e| e.to_string())
             .and_then(|()| crate::land::reproduce(project, &job)),
+        Command::Land { ref arguments }
+            if arguments.first().is_some_and(|mode| mode == "--prefixes") =>
+        {
+            let [_, source, target, verdict, base, prefixes @ ..] = arguments.as_slice() else {
+                return ExitCode::FAILURE;
+            };
+            crate::land::prefix::compile(
+                source.as_ref(),
+                target.as_ref(),
+                verdict.as_ref(),
+                base,
+                prefixes,
+            )
+        }
         Command::Land { arguments } => std::env::set_current_dir(&root)
             .map_err(|e| e.to_string())
             .and_then(|()| crate::land::run(&arguments)),
