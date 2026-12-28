@@ -118,9 +118,15 @@ pub(super) fn check(base: &str, staged: &[&str]) -> Result<(Verdict, Option<Job>
             return Ok((verdict, Some(job)));
         }
         if attempt == 1 {
-            return Err(format!("prefix check interrupted twice, last job {job}"));
+            let why = super::failure::ending(&job);
+            return Err(format!(
+                "prefix check interrupted twice, last job {job}{why}"
+            ));
         }
-        eprintln!("prefix job {job} interrupted, retrying");
+        eprintln!(
+            "prefix job {job} interrupted{}, retrying",
+            super::failure::ending(&job)
+        );
     }
     unreachable!()
 }
