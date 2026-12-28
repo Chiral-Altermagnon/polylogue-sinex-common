@@ -275,20 +275,14 @@ fn check_in_clone(
         if git(&["show", "-s", "--format=%P", sha])? != parent {
             return Err(format!("unexpected prefix parent for {sha}"));
         }
-        let change = inputs::changed(root, parent, sha)?;
-        if change == inputs::Change::Reuse {
+        let inputs = inputs::changed(root, parent, sha)?;
+        if inputs.is_empty() {
             eprintln!("prefix {sha} has the same compiler inputs as {parent}");
             parent = sha;
             continue;
         }
         let workspace = checkout(sha)?;
-        let selection = workspace.changed(parent)?;
-        // A build script or macro can name inputs unknown to the test selector.
-        let packages = if change == inputs::Change::Embedded && selection.is_empty() {
-            None
-        } else {
-            workspace.packages_to_build(&selection)
-        };
+        let packages = workspace.packages_for_inputs(parent, &inputs)?;
         // Blame a change only if the tree without it builds and the tree with
         // it fails again.
         let mut passed = true;

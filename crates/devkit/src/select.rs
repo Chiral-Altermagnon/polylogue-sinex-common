@@ -234,6 +234,18 @@ impl Workspace {
         Ok(Self { root, packages })
     }
 
+    /// The landing worker has a clean clone of the exact staged commit.
+    /// Its inputs also include sources that embed changed data.
+    #[cfg(feature = "cli")]
+    pub(crate) fn packages_for_inputs(
+        &self,
+        base: &str,
+        inputs: &[String],
+    ) -> Result<Option<BTreeSet<String>>, String> {
+        let (selection, _) = select_files(&self.root, inputs, &self.packages, base)?;
+        Ok(self.packages_to_build(&selection))
+    }
+
     /// The tests affected by changes since the merge base with `base`:
     /// committed, staged, unstaged and untracked files.
     pub fn changed(&self, base: &str) -> Result<Selection, String> {
@@ -270,9 +282,6 @@ impl Workspace {
             tests.normalize();
             files.push(linked);
         }
-        // proc-macro2 keeps the text of every file parsed on this thread. The
-        // selection holds no spans, and the landing queue selects for hours.
-        proc_macro2::extra::invalidate_current_thread_spans();
         changes.verify_source()?;
         Ok(Plan {
             base: changes.base().to_owned(),
@@ -382,9 +391,13 @@ fn select_files(
 ) -> Result<(Selection, Vec<FileRules>), String> {
     let paths: Vec<PathBuf> = files.iter().map(|file| lexical(&root.join(file))).collect();
     let readers = readers::of(root, packages, &paths)?;
-    Ok(trace(root, files, packages, &readers, |file, package| {
+    let result = trace(root, files, packages, &readers, |file, package| {
         functions::changed_tests(root, base, file, package)
-    }))
+    });
+    // proc-macro2 keeps the text of every file parsed on this thread. The
+    // selection holds no spans, and the landing queue selects for hours.
+    proc_macro2::extra::invalidate_current_thread_spans();
+    Ok(result)
 }
 
 /// The files of the working copy at `root` that differ from `commit`.
