@@ -151,6 +151,11 @@ Four operators, each with one meaning in both products:
 | `F ~ "s"` | contains (case-insensitive substring); for prose fields, through the trigram index |
 | `F ^ "s"` | case-sensitive literal prefix. On a typed path, matches the path itself and its descendants by whole components |
 
+- Quote a literal star as in `F:"pre*"`. For a case-insensitive substring
+  use `F ~ "pre"`. For an identifier prefix use `F ^ "pre"`. A pattern
+  like `glob(F, "pre*") = true` matches case and position, including inside
+  a path component. The catalog says which fields support patterns.
+  `F:*`, equality and search words keep their meanings.
 - `F:unknown` is true where the value is unknown and `F:known` where it is
   known. Both are two-valued, so they select exactly the rows three-valued
   conditions skip.

@@ -2,7 +2,7 @@
 //! corrected query. The type rules are the checker's (`crate::check`); the
 //! parser applies them to each node as it builds it.
 use crate::ast::*;
-use crate::catalog::{Catalog, ExtensionPosition, ExtensionSlot, FieldKind};
+use crate::catalog::{Catalog, ExtensionPosition, ExtensionSlot, FieldKind, NaturalMatch, Pattern};
 use crate::check::{Checker, Place, Scope};
 use crate::{Error, ErrorKind};
 use std::collections::BTreeSet;
@@ -283,7 +283,8 @@ pub(crate) fn starts_with_source(text: &str, catalog: &Catalog) -> bool {
 }
 /// Parse a complete query using one immutable vocabulary snapshot.
 pub fn parse(text: &str, catalog: &Catalog) -> Result<Query, Error> {
-    match parse_once(text, catalog) {
+    let parse_once = |text: &str| parse_internal(text, catalog, false).map(|p| p.query);
+    match parse_once(text) {
         Ok(query) => Ok(query),
         Err(mut error) => {
             // A suggestion is a complete query that parses as given, also
@@ -294,7 +295,7 @@ pub fn parse(text: &str, catalog: &Catalog) -> Result<Query, Error> {
                 if !seen.insert(corrected.clone()) {
                     break;
                 }
-                match parse_once(&corrected, catalog) {
+                match parse_once(&corrected) {
                     Ok(query) => {
                         if crate::bind::check_parsed(&query, catalog).is_ok() {
                             error.suggestion = Some(corrected);
@@ -307,9 +308,6 @@ pub fn parse(text: &str, catalog: &Catalog) -> Result<Query, Error> {
             Err(error)
         }
     }
-}
-fn parse_once(text: &str, catalog: &Catalog) -> Result<Query, Error> {
-    parse_internal(text, catalog, false).map(|parsed| parsed.query)
 }
 pub(crate) fn parse_typed(text: &str, catalog: &Catalog) -> Result<Parsed, Error> {
     parse_internal(text, catalog, true)
@@ -1134,6 +1132,7 @@ impl Parser<'_> {
         } else {
             field
         };
+        self.check_pattern(scope, field, &value, start)?;
         self.check.check_match(scope, field, &mut value, start)?;
         Ok(self.cond(
             start,
@@ -1142,6 +1141,101 @@ impl Parser<'_> {
                 value,
             },
         ))
+    }
+    // A scalar in a programmatically built tree is data. Only the
+    // spelling the author typed can be an ambiguous pattern.
+    fn check_pattern(
+        &self,
+        scope: &Scope,
+        field: &str,
+        value: &Value,
+        start: usize,
+    ) -> Result<(), Error> {
+        let span = Span {
+            start,
+            end: self.end(),
+        };
+        let values = match value {
+            Value::Set { values } => values.as_slice(),
+            scalar => std::slice::from_ref(scalar),
+        };
+        if let Some(text) = values.iter().find_map(star_pattern)
+            && let Some(spec) = self.check.scope_field(scope, field)
+            && spec.values.is_empty()
+            && matches!(
+                spec.kind,
+                FieldKind::Text
+                    | FieldKind::Exact
+                    | FieldKind::Substring
+                    | FieldKind::Subtree
+                    | FieldKind::Json
+                    | FieldKind::Reference
+                    | FieldKind::Words
+                    | FieldKind::List(_)
+            )
+        {
+            use crate::format::quote;
+            let literal = format!("{field}:{}", quote(text));
+            let error = Error::new(
+                ErrorKind::BadValue,
+                format!("unquoted `*` in `{field}:` is ambiguous"),
+                start,
+            )
+            .length(span.end.saturating_sub(start))
+            .hint(format!("For a literal star write {literal}"));
+            // A relation stands only for the unit's own field, not for a
+            // column that carries its value elsewhere.
+            if spec.pattern == Pattern::LiteralOnly
+                || matches!(spec.kind, FieldKind::List(_))
+                || matches!(spec.pattern, Pattern::Exists(_)) && spec.name != field
+            {
+                return Err(error);
+            }
+            let mut positional = false;
+            let mut term = |value: &Value| {
+                let Some(text) = star_pattern(value) else {
+                    return format!("{field}:{}", value_surface(value));
+                };
+                let inner = text.trim_matches('*');
+                let predicate = if matches!(
+                    spec.natural_match(),
+                    NaturalMatch::Contains | NaturalMatch::Words
+                ) && !inner.is_empty()
+                    && !inner.contains('*')
+                {
+                    format!("{field} ~ {}", quote(inner))
+                } else {
+                    positional = true;
+                    // On a path ^ means a whole component, not a string prefix.
+                    match text.strip_suffix('*') {
+                        Some(prefix) if !prefix.contains('*') && spec.kind == FieldKind::Exact => {
+                            format!("{field} ^ {}", quote(prefix))
+                        }
+                        _ => format!("glob({field}, {}) = true", quote(text)),
+                    }
+                };
+                match &spec.pattern {
+                    Pattern::Exists(unit) => format!("exists {unit}({predicate})"),
+                    _ => predicate,
+                }
+            };
+            let predicate = match values {
+                [only] => term(only),
+                _ => format!(
+                    "({})",
+                    values.iter().map(term).collect::<Vec<_>>().join(" OR ")
+                ),
+            };
+            let error = if positional {
+                error.hint(format!(
+                    "The pattern matches case and position. For a literal star write {literal}"
+                ))
+            } else {
+                error
+            };
+            return Err(error.suggestion(self.replace(span, &predicate)));
+        }
+        Ok(())
     }
     /// `EXPR OP value`, `EXPR between A and B`, `EXPR in RANGE`, `EXPR in (QUERY)`.
     fn comparison(&mut self, scope: &Scope, start: usize) -> Result<Condition, Error> {
@@ -1918,6 +2012,16 @@ pub(crate) fn is_parameter_name(name: &str) -> bool {
         .next()
         .is_some_and(|c| c.is_alphabetic() || c == '_')
 }
+fn star_pattern(value: &Value) -> Option<&str> {
+    match value {
+        Value::Scalar {
+            text,
+            quoted: false,
+        } if text.contains('*') => Some(text),
+        _ => None,
+    }
+}
+
 fn value_surface(value: &Value) -> String {
     match value {
         Value::Scalar { text, quoted: true } => {
