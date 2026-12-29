@@ -1,7 +1,5 @@
-//! What earlier runs establish about work not done yet: which tests exist
-//! and what they took, what a comparable build took, whether an identical
-//! scope already passed, and which tests nobody has run. Every answer names
-//! its runs, and says why when there are none. Nothing here skips a test.
+//! What earlier runs tell us about the cost of a build and its tests,
+//! which tests have yet to run, and which failures predate a change.
 use super::{Level, RunRow, Store, outcomes};
 use crate::{
     Tree,
@@ -182,117 +180,6 @@ impl Store {
             "summed_test_ms": {"tests": timed.len(), "ms": timed.iter().sum::<i64>()},
             "test_build": cost("test build"),
             "test": cost("test"),
-        }))
-    }
-
-    /// Whether this exact test command already passed on this exact source.
-    ///
-    /// The scope of a run is its command and arguments, HEAD tree,
-    /// uncommitted changes, toolchain, host, build environment and shared
-    /// crates. All must be recorded and equal, and no run of the same scope
-    /// may have failed. Anything short of that is listed with what differs.
-    pub(crate) fn reuse(
-        &self,
-        project: &str,
-        args: &[String],
-        tree: &Tree,
-        linked: bool,
-    ) -> rusqlite::Result<Value> {
-        let mut refused = Vec::new();
-        if tree.git_tree.is_none() || tree.observation_error.is_some() {
-            refused.push("this checkout could not be read");
-        }
-        if linked {
-            refused.push("the shared crates are linked to a local checkout");
-        }
-        let own = args.iter().take_while(|arg| arg.as_str() != "--");
-        if own
-            .map(|arg| arg.split('=').next().unwrap_or_default())
-            .any(|flag| matches!(flag, "--changed" | "--base" | "--failed"))
-        {
-            refused.push("the arguments select by a comparison or an earlier run");
-        }
-        let args_json = serde_json::to_string(args).expect("strings serialize");
-        let environment = crate::run::environment_digest(std::env::vars_os());
-        let (toolchain, host) = (super::toolchain(), super::host());
-        let mut query = self.conn.prepare(
-            "SELECT id, status, args, git_tree, dirty, toolchain, host, observation_error,
-                    (SELECT json_group_array(json(plan)) FROM selections WHERE run = runs.id)
-             FROM runs WHERE project = ?1 AND command = 'test'
-               AND (args = ?2 OR git_tree = ?3) ORDER BY id DESC LIMIT 50",
-        )?;
-        let candidates = query
-            .query_map(params![project, args_json, tree.git_tree], |row| {
-                let id: i64 = row.get(0)?;
-                let status: String = row.get(1)?;
-                let mut differs = Vec::new();
-                if row.get::<_, String>(2)? != args_json {
-                    differs.push("arguments");
-                }
-                if row.get::<_, Option<String>>(3)? != tree.git_tree {
-                    differs.push("commit content");
-                }
-                if row.get::<_, Option<String>>(4)? != tree.dirty {
-                    differs.push("uncommitted changes");
-                }
-                if row.get::<_, Option<String>>(5)? != toolchain {
-                    differs.push("toolchain");
-                }
-                if row.get::<_, Option<String>>(6)? != host {
-                    differs.push("host");
-                }
-                if row.get::<_, Option<String>>(7)?.is_some() {
-                    differs.push("source could not be observed");
-                }
-                let plans = super::queries::decode_json(&row.get::<_, String>(8)?)?;
-                match plans.as_array().map(Vec::as_slice) {
-                    None | Some([]) => differs.push("scope not recorded"),
-                    Some(plans) => {
-                        for plan in plans {
-                            if plan["environment"] != environment.as_str() {
-                                differs.push("build environment");
-                            }
-                            if plan["linked_common"] != false {
-                                differs.push("linked shared crates");
-                            }
-                            if !plan["changes"].is_null()
-                                || plan["rerun_reports"] != false
-                                || !plan["failed_run"].is_null()
-                            {
-                                differs.push("ran a narrowed selection");
-                            }
-                        }
-                    }
-                }
-                differs.dedup();
-                Ok((id, status, differs))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let exact = |wanted: &[&str]| {
-            candidates
-                .iter()
-                .filter(|(_, status, differs)| {
-                    differs.is_empty() && wanted.contains(&status.as_str())
-                })
-                .map(|(id, ..)| *id)
-                .collect::<Vec<_>>()
-        };
-        let (passed, failed) = (exact(&["passed"]), exact(&["failed", "stalled"]));
-        if !failed.is_empty() {
-            refused.push("a run of this exact scope failed");
-        }
-        if passed.is_empty() {
-            refused.push("no run of this exact scope passed");
-        }
-        Ok(json!({
-            "reusable": refused.is_empty(),
-            "refused": refused,
-            "passed_runs": passed,
-            "failed_runs": failed,
-            "near_misses": candidates.iter().filter(|(_, _, differs)| !differs.is_empty()).take(10)
-                .map(|(id, status, differs)| json!({"run": id, "status": status, "differs": differs}))
-                .collect::<Vec<_>>(),
-            "not_covered": "time, network, services and files Git ignores can still change a result; this never skips a test",
         }))
     }
 

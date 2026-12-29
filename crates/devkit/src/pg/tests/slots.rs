@@ -39,9 +39,7 @@ fn slots_are_taken_in_order_and_each_test_gets_a_fresh_clone() {
     drop(first);
     assert!(!server.database_exists("order_test0").unwrap());
     // A database that a killed holder of the slot left is replaced.
-    server
-        .clone_database(&databases.template, "order_test0")
-        .unwrap();
+    clone_database(server.socket(), &databases.template, "order_test0").unwrap();
     server
         .sql("order_test0", "INSERT INTO t VALUES (1)")
         .unwrap();
@@ -327,4 +325,34 @@ fn slot_configuration_child() {
     // SAFETY: as above.
     unsafe { env::set_var("DEVKIT_PG_SLOTS", "many") };
     assert!(Slots::from_env().is_err());
+}
+
+#[test]
+fn concurrent_waiters_notice_when_their_process_acquires_a_slot() {
+    let server = Server::start(&ClusterOptions::default()).unwrap();
+    let databases = demo_schema(&server, "concurrent", "one");
+    let slots = Slots {
+        ordinary: 1,
+        large: 1,
+        failed: 0,
+    };
+    let mut holder = hold_in_child(&server, &databases.template, 1);
+    let (taken, waiting) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                let db = take(&server, &databases.template, Family::Ordinary, &slots);
+                taken.send(db).unwrap();
+            });
+        }
+        let early = waiting.recv_timeout(Duration::from_millis(500));
+        holder.kill().unwrap();
+        holder.wait().unwrap();
+        assert!(early.is_err());
+        let first = waiting.recv_timeout(Duration::from_secs(30)).unwrap();
+        let other = waiting.recv_timeout(Duration::from_secs(5));
+        drop(first);
+        let second = other.expect("second waiter should use overflow while first is held");
+        assert_eq!(second.name, "concurrent_test1");
+    });
 }

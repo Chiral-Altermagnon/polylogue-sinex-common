@@ -71,6 +71,23 @@ fn schema_template_and_test_clones() {
             ),
         )
         .unwrap();
+    // A stopped creator left the schema clone without its database setting.
+    server
+        .sql(
+            "postgres",
+            &format!(
+                "ALTER DATABASE {} RESET default_transaction_read_only",
+                databases.schema
+            ),
+        )
+        .unwrap();
+    assert_eq!(
+        server
+            .sql(&databases.schema, "SHOW transaction_read_only")
+            .unwrap()
+            .trim(),
+        "off"
+    );
     // A second ensure reuses the data and restores template status.
     let failing = |_: &Server, _: &str| -> Result { Err("must not run".into()) };
     let again = Schema {
@@ -197,47 +214,6 @@ fn names_are_checked() {
     assert!(SchemaDatabases::new(&"a".repeat(37), "0123456789abcdef").is_ok());
     assert!(check_name("demo_schema_0123").is_ok());
     assert!(check_name("drop table").is_err());
-}
-
-#[test]
-fn hash_covers_contents_and_extras() {
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("a.sql"), "one").unwrap();
-    let first = schema_hash(&[dir.path().to_owned()], &["pg 18"]).unwrap();
-    assert_eq!(
-        first,
-        schema_hash(&[dir.path().to_owned()], &["pg 18"]).unwrap()
-    );
-    assert_ne!(
-        first,
-        schema_hash(&[dir.path().to_owned()], &["pg 17"]).unwrap()
-    );
-    let copy = tempfile::tempdir().unwrap();
-    fs::write(copy.path().join("a.sql"), "one").unwrap();
-    assert_eq!(
-        first,
-        schema_hash(&[copy.path().to_owned()], &["pg 18"]).unwrap()
-    );
-    let linked = tempfile::tempdir().unwrap();
-    let linked_file = linked.path().join("linked.sql");
-    fs::write(&linked_file, "linked one").unwrap();
-    std::os::unix::fs::symlink(&linked_file, dir.path().join("linked.sql")).unwrap();
-    let with_link = schema_hash(&[dir.path().to_owned()], &["pg 18"]).unwrap();
-    fs::write(&linked_file, "linked two").unwrap();
-    assert_ne!(
-        with_link,
-        schema_hash(&[dir.path().to_owned()], &["pg 18"]).unwrap()
-    );
-    fs::remove_file(dir.path().join("linked.sql")).unwrap();
-    fs::write(dir.path().join("a.sql"), "two").unwrap();
-    assert_ne!(
-        first,
-        schema_hash(&[dir.path().to_owned()], &["pg 18"]).unwrap()
-    );
-    assert_ne!(
-        schema_hash(&[], &["a\0b"]).unwrap(),
-        schema_hash(&[], &["a", "b"]).unwrap()
-    );
 }
 
 #[test]
@@ -744,17 +720,14 @@ fn a_built_template_accepts_no_connections() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert!(
-        server
-            .clone_database(&databases.template, "sealed_copy")
+        clone_database(server.socket(), &databases.template, "sealed_copy")
             .unwrap_err()
             .contains("being accessed by other users")
     );
     let again = demo_schema(&server, "sealed", "one");
     assert_eq!(again, databases);
     assert_eq!(allows(&server), "f");
-    server
-        .clone_database(&databases.template, "sealed_copy")
-        .unwrap();
+    clone_database(server.socket(), &databases.template, "sealed_copy").unwrap();
     session.kill().unwrap();
     session.wait().unwrap();
 }

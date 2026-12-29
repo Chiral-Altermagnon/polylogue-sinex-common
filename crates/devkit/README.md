@@ -5,7 +5,7 @@ history, changed-package selection, test databases and NATS servers, the
 `#[devkit::test]` fixtures, and the bench, coverage, fuzz and VM runners. A
 product's `xtask` is a thin binary that starts a `devkit::Run`, adds its own
 steps and checks, and passes the shared commands (`status`, `history`,
-`changed`, `land`, `db`) to `devkit::cli`.
+`changed`, `land`) to `devkit::cli`.
 
 Devkit targets data and guarantees, not one machine. It starts what a run
 needs and stops it on drop, takes paths and services from configuration or
@@ -18,8 +18,10 @@ runner can set them. Nothing here knows a particular runner or host.
 Fixture consumers use `default-features = false` and select `pg` and/or
 `nats` when needed. This keeps `Fixture`, `#[devkit::test]`, service ownership
 and process helpers available without the run recorder or source parser.
+The basic helpers need neither BLAKE3 nor JSON. The watcher hashes its
+inputs, and PostgreSQL reads its capabilities as JSON.
 The `runner` feature adds `Run`, result/diagnostic types, changed-test
-selection and local dependency linking. `history` includes `runner`; the
+selection, Cargo metadata and local dependency linking. `history` includes `runner`; the
 default `cli` feature includes history, and `bench` includes history too.
 `serve` adds the source watcher and restarts of a development stack.
 `user_manager` asks the systemd user manager and reads its answers without any
@@ -36,6 +38,14 @@ own checks), prints a short summary and records itself in one machine-wide
 SQLite store at `$XDG_STATE_HOME/devkit/runs.db` (`XDG_STATE_HOME` defaults
 to `~/.local/state`, and setting it moves the store). History is data, never
 a gate: a store that cannot be opened is reported and the run continues.
+
+Use `Run::validate` around independent checks. During `check`, a formatting
+error, a denied lint or a stale generated file leaves a failed stage and
+the remaining checks and tests still run. Keep dependent steps together
+inside one validation, such as installing an extension and then checking it.
+A termination signal or compiler error stops the build. Selection, setup and execution are
+prerequisites and propagate errors directly. Standalone `lint` still stops
+at its first failure. The summary and run history retain all failed stages.
 
 The store stays small without deleting anything: a run's passed, ignored and
 filtered tests are one compressed set of interned test IDs with their
@@ -109,8 +119,8 @@ target and test options. Every selected test runs unless the arguments ask
 for `--fail-fast` or `--max-fail`.
 `Nextest::junit` names a path the run's JUnit report is copied to after the
 run, also when tests fail; a changed-file selection that selects nothing
-builds and reports nothing. `Run::nextest_with_setup` runs a fixture callback
-after a selection calls for a build and passes the returned environment to
+builds and reports nothing. `Run::run_selected` runs the fixture callback
+only for a nonempty selection and passes the returned environment to
 both the build and the test processes. Use `-p <package>` to compile that
 package's test targets and its dependencies. A nextest `-E 'package(...)'` filter selects
 execution within the Cargo build scope; it does not replace `-p`. A product
@@ -159,23 +169,34 @@ uses the crate.
 filterset. The diff is taken against the merge base with `origin/master`, or
 with `--base REF` (also `--base=REF`, which implies `--changed`), and
 includes committed, staged, unstaged and untracked files. A product with
-multiple checks can capture these paths once using `Changes::capture` with
-its observed source and resolved comparison. Pass the same `Changes` to
-`Workspace::affected` for test selection and use `Changes::files` for other
-checks. A moving base ref leaves the captured comparison intact. Selection
-fails when the checkout differs from the captured source.
+multiple checks calls `Run::select_tests` once. Its `SelectedTests` exposes
+the comparison's workspace, paths and plan for lint, feature resolution and
+service setup. Pass that selection to `Run::run_selected` to record and run
+the final arguments. Moving the base ref cannot change the comparison.
+Editing the source or its linked checkout invalidates it.
 
 Two environment variables apply to every `Run::nextest` step of a command,
 so a product's whole `check` follows them without arguments of its own.
 `DEVKIT_TEST_BASE=COMMIT` selects as `--base COMMIT` does, unless the step
 chose its own comparison. `DEVKIT_TEST_RERUN=PATH` (a JUnit report or a
-directory of them) runs only the tests that failed there and, unless the
-step names its packages, builds only theirs. For a plain `--tests` rerun
+directory of them) runs only the tests that failed there. With a comparison,
+Cargo still builds the selected packages together so the same dependency
+features are enabled. A comparison report carries the candidate package
+names in an XML processing instruction that other JUnit readers ignore.
+At the base, devkit builds the named packages still present there. An
+explicit package scope takes precedence. Without any of these scopes,
+only the failed tests' packages are built. For a plain `--tests` rerun
 with only library failures, Cargo builds just the library test targets.
-Either narrowing lets a step
-run no tests, since a computed selection can name only ignored ones. The
-host's merge check sets the base for the check and the report for its
-rerun at the merge base.
+Either narrowing lets a step run no tests, since a computed selection can
+name only ignored ones.
+
+During a check or host retry, a successful build followed by nextest exit
+100 and a report with failed cases lets the caller finish its validations.
+`Run::finish` returns 100 only when the failed cases are the sole failure.
+The host can then compare them with isolated and base runs. A missing
+report, changed source or failed validation makes the check ineligible.
+An explicit `--failed RUN` must execute at least one requested case, even
+when combined with an empty comparison.
 
 Each changed file selects by the narrowest rule that holds for it:
 
@@ -232,15 +253,10 @@ same, with stable rule names: `workspace-setting`, `outside-packages`,
 `test-binary`, `test-functions`, `test-source`,
 `package` and `covered` (an earlier file selected that package already). Once
 a file selects the workspace the rest are not examined. `Workspace::plan`
-returns this with the selection; `affected` returns the selection alone.
-
-`devkit::select::Workspace::read(root)` reads the members and their
-dependencies on each other; `changed(base)` returns a `Selection`, which is
-`Workspace` or `Tests` with the packages selected with their dependents, the
-packages selected alone, the binaries and the named tests.
-`packages_to_build(&selection)` gives the packages whose test targets must be
-built to run it (`None` for all), so a caller can pass them to Cargo as
-`-p`; `filterset()` gives the nextest expression.
+returns these rules with the selection. `Plan::build` lists packages whose
+test targets must be built (`None` for the whole workspace). `Plan::filter`
+is the nextest expression. History and landing attribution use the same
+plan to decide whether it selected a given binary and test name.
 
 ## Landing
 
@@ -262,10 +278,12 @@ fresh committed snapshot with its locked Nix environment: the product's
 `cargo xtask check` with `DEVKIT_TEST_BASE` set to the merge base, so every
 test step runs only the tests the change can affect (see
 [Changed-package selection](#changed-package-selection)), after formatting, lint and the build. Nextest
-retries a failed test once. Tests that still fail run again, alone, at the
-merge base (`DEVKIT_TEST_RERUN` names the failed run's JUnit reports); a test
-that fails there too does not count against the change, so a broken default
-branch still admits its fix. Full suites, fuzzing, properties and packaging
+retries a failed test once. If only tests failed, AgentCTL runs those
+cases alone on the candidate with the same comparison and
+`DEVKIT_TEST_RERUN` pointing to the check's reports. Cases still failing
+run at the merge base without `DEVKIT_TEST_BASE`. A failure there too
+does not count against the change. Gate builds set `CARGO_INCREMENTAL=0`.
+Full suites, fuzzing, properties and packaging
 run on the default branch on a schedule and are fixed forward.
 
 AgentCTL signs successful results on the host and verifies the signature
@@ -448,7 +466,6 @@ records why in `observation_error` and has no tree.
 |---|---|
 | `runs`, `failures [RUN]`, `diagnostics [RUN] [--level error]` | one checkout's runs, their failing tests and their compiler messages |
 | `diagnostic-changes [BEFORE AFTER]` | compiler messages that are new, gone or unchanged between two runs of the same command (default: the last run and the one before). A line move is no change. When the later build did not finish, missing messages are `not_seen`, never `gone` |
-| `reuse -- ARGS` | whether `test ARGS` already passed with equal arguments, commit content, uncommitted changes, toolchain, host, build environment and unlinked shared crates, and no run of that scope failed. Other runs are listed with what differs; a run recorded without its scope never counts. It informs and never skips a test |
 | `unrun [--days N]` | known tests no recorded run of any checkout executed in the last days, ignored ones apart, with a command that runs a sample; and failures that a narrowed passing run of the same source had not selected. Runs elsewhere, such as hosted ones, are not in the store |
 | `intermittent` | tests that passed in one run and failed in another at the same tree and uncommitted-changes hash; different commits with the same tree group together. Each group lists every run with its statuses, checkout, command, toolchain and host. A `flaky` status (failed, then passed on retry) is shown but counts as neither. `results_without_tree` counts results left out because their run has no tree |
 | `first-failing SUITE TEST` | every recorded result of one test in run start order, and the first that failed or was flaky, with whether that run was at a clean HEAD, had uncommitted changes, or is unknown. This is the order runs happened in, not a bisection |
@@ -552,7 +569,7 @@ does not accumulate exited postmasters. If the owner is killed, the existing
 watchdog stops the cluster and removes its files; reaping processes orphaned
 by abrupt owner death remains the platform init's responsibility.
 
-- Each schema version, named by a hash of the schema sources, is built once
+- Each schema version, named by a hash supplied by the product, is built once
   into a template database and copied to the read-only **schema database**
   that `DATABASE_URL` points at. Its builder holds a file lock in the
   server's socket directory while it builds into `<project>_building_<hash>`
@@ -578,10 +595,9 @@ by abrupt owner death remains the platform init's responsibility.
 - A failing (panicking) test's database is renamed to one of a fixed set of
   kept failed databases, `<project>_failed<j>`, replacing the oldest failure,
   and its name printed with a `psql -h <socket> <name>` line that opens it.
-- A project therefore never has more test databases on a server than its
-  ordinary and large slots, one more for each test process that holds
-  several of a family, and its kept failed databases, whatever happens to
-  the tests. `Slots` holds the three numbers. Their defaults are the
+- Waiters check again whether their process holds a database after each
+  wait. Concurrent requests within one process can use multiple overflow
+  slots. `Slots` configures ordinary, large and kept failed counts. Their defaults are the
   host's parallelism (nextest's default thread count), 4 and 5, and
   `DEVKIT_PG_SLOTS`, `DEVKIT_PG_LARGE_SLOTS` and `DEVKIT_PG_FAILED_KEPT`
   replace them, set by the product's `xtask` (through `Nextest::env`) or by
@@ -599,8 +615,8 @@ by abrupt owner death remains the platform init's responsibility.
   library never discovers a service on its own during a test run. It also
   drops the uniquely named test databases of earlier devkit versions
   (`t_<pid>_<seconds>_<number>`) once nothing is connected to them.
-- `xtask db ensure | url | psql [DATABASE] | exec | drop-unused | ready`
-  drives it.
+- Every schema acquisition sets the read-only default again, including
+  after an interrupted creation. Sinex owns its `xtask db` commands.
 
 An ignored test, `benchmark_database_clones`, times `FILE_COPY` and
 `WAL_LOG` in its own throwaway cluster with a synthetic template: 50 clones
@@ -688,9 +704,7 @@ until the final group signal, so an exited leader's ID cannot be reused during
 cleanup. Ordinary `Run` commands stay in the caller's group and receive
 terminal signals directly. `development_lock` holds one stack per checkout
 through a file lock on a persistent file under the checkout's ignored `target`
-directory; the kernel releases it when the process exits. Source-content
-hashing (shared with schema hashes) detects additions, removals and edits
-while excluding build output. A product supplies service setup, executable
+directory. The kernel releases it when the process exits. A product supplies service setup, executable
 arguments and a real readiness probe.
 
 With the `serve` feature, `devkit::serve::SourceWatch` watches the inputs of a

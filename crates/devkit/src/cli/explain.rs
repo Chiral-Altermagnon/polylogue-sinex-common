@@ -3,7 +3,7 @@
 use super::{quote, with_store};
 use crate::{
     Tree,
-    select::{Changes, Rule, Workspace},
+    select::{Comparison, Rule},
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, path::Path};
@@ -40,9 +40,10 @@ pub(super) fn changed(
     base: &str,
     json: bool,
 ) -> Result<String, String> {
-    let workspace = Workspace::read(root)?;
     let source = Tree::observe(root);
-    let plan = workspace.plan(&Changes::capture(root, base, &source)?)?;
+    let Comparison {
+        workspace, plan, ..
+    } = Comparison::capture(root, base, &source)?;
     let members: BTreeSet<String> = workspace
         .members()
         .map(|(name, _)| name.to_owned())
@@ -191,35 +192,6 @@ pub(super) fn diagnostic_changes(changes: &Value, json: bool) -> String {
             ));
         }
     }
-    lines.join("\n")
-}
-
-pub(super) fn reuse(answer: &Value, json: bool) -> String {
-    if json {
-        return answer.to_string();
-    }
-    let mut lines = vec![];
-    if answer["reusable"] == true {
-        lines.push(format!(
-            "this exact scope passed in run {}",
-            answer["passed_runs"][0]
-        ));
-    } else {
-        lines.push("no earlier result covers this scope:".into());
-        lines.extend(texts(&answer["refused"]).map(|reason| format!("  {reason}")));
-    }
-    for near in answer["near_misses"].as_array().into_iter().flatten() {
-        lines.push(format!(
-            "  run {} ({}) differs in: {}",
-            near["run"],
-            near["status"].as_str().unwrap_or_default(),
-            texts(&near["differs"]).collect::<Vec<_>>().join(", ")
-        ));
-    }
-    lines.push(format!(
-        "note: {}",
-        answer["not_covered"].as_str().unwrap_or_default()
-    ));
     lines.join("\n")
 }
 

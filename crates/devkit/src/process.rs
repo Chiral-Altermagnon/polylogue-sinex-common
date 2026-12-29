@@ -1,4 +1,4 @@
-//! Owned service process groups and source changes for development commands.
+//! Owned service process groups and checkout locks for development commands.
 use signal_hook::{
     consts::{SIGINT, SIGTERM},
     iterator::Signals,
@@ -293,30 +293,6 @@ pub fn development_lock(root: &Path) -> Result<fs::File, String> {
     file.try_lock()
         .map_err(|e| format!("development stack already running or lock unavailable: {e}"))?;
     Ok(file)
-}
-
-/// Hash source contents, including additions and removals, without build outputs
-/// or files under `excluded`.
-pub fn source_hash_excluding(
-    root: &Path,
-    excluded: &[std::path::PathBuf],
-) -> Result<blake3::Hash, String> {
-    crate::files::hash(&[root.to_owned()], &[], false, |path, directory| {
-        if excluded.iter().any(|excluded| path.starts_with(excluded)) {
-            return false;
-        }
-        if directory {
-            path == root
-                || !matches!(
-                    path.file_name().and_then(|s| s.to_str()),
-                    Some("target" | ".git" | ".direnv" | "fuzz")
-                )
-        } else {
-            path.extension()
-                .is_some_and(|e| e == "rs" || e == "toml" || e == "json")
-                || path.file_name().is_some_and(|name| name == "Cargo.lock")
-        }
-    })
 }
 
 mod held;

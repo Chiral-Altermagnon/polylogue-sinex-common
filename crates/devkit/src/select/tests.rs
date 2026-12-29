@@ -39,7 +39,8 @@ fn narrowed(
     args: &[String],
     narrowing: &Narrowing,
 ) -> Result<(Vec<String>, bool), String> {
-    nextest_args(root, args, narrowing).map(|narrowed| (narrowed.args, narrowed.unchanged))
+    nextest_args(root, &Tree::observe(root), args, narrowing)
+        .map(|narrowed| (narrowed.args, narrowed.unchanged))
 }
 
 fn no_functions(_: &str, _: &Package) -> Option<BTreeSet<String>> {
@@ -224,7 +225,8 @@ fn packages_to_build_follow_reverse_dependencies_only_for_production_changes() {
     };
     let built = |selection: Selection| {
         workspace
-            .packages_to_build(&selection)
+            .build_scope(&selection)
+            .0
             .map(|set| set.into_iter().collect::<Vec<_>>())
     };
     assert_eq!(
@@ -375,10 +377,10 @@ fn diff_includes_commits_index_working_files_untracked_and_both_sides_of_renames
     assert_ne!(Some(captured.base()), source.head.as_deref());
     git_ok(root, &["branch", "-f", "baseline", "HEAD"]);
     let workspace = Workspace::read(root).unwrap();
-    assert!(workspace.changed("baseline").unwrap().is_empty());
+    assert!(changed(root, "baseline").unwrap().is_empty());
     assert_eq!(captured.files(), ["base/src/lib.rs"]);
     assert_eq!(
-        workspace.affected(&captured).unwrap(),
+        workspace.plan(&captured).unwrap().selection,
         tests(&["base"], &[], &[], &[])
     );
 
@@ -386,7 +388,7 @@ fn diff_includes_commits_index_working_files_untracked_and_both_sides_of_renames
     std::fs::write(root.join("base/src/main.rs"), "fn main() {}\n").unwrap();
     assert!(
         workspace
-            .affected(&captured)
+            .plan(&captured)
             .unwrap_err()
             .contains("checkout changed")
     );
@@ -673,11 +675,11 @@ fn test_only_modules_select_their_package_without_dependents() {
     }
     let workspace = Workspace::read(root).unwrap();
     assert_eq!(
-        workspace.packages_to_build(&after_change("core/src/tests.rs")),
+        workspace.build_scope(&after_change("core/src/tests.rs")).0,
         Some(["core".to_owned()].into())
     );
     assert_eq!(
-        workspace.packages_to_build(&after_change("core/src/parse.rs")),
+        workspace.build_scope(&after_change("core/src/parse.rs")).0,
         Some(["core".to_owned(), "user".to_owned()].into())
     );
 }
@@ -750,6 +752,11 @@ fn a_rerun_runs_only_the_failed_tests_and_builds_their_packages() {
     )
     .unwrap();
     assert_eq!(narrowed(dir.path(), &[], &rerun).unwrap(), (vec![], true));
+    let explicit = Narrowing {
+        failed: Some([("client".into(), "restart".into())].into()),
+        ..rerun
+    };
+    assert!(narrowed(dir.path(), &[], &explicit).is_err());
 }
 
 #[test]
@@ -853,5 +860,233 @@ fn a_failed_run_is_taken_out_of_the_arguments_once() {
             ]),
             false
         )
+    );
+}
+
+#[test]
+fn a_moving_base_cannot_widen_the_recorded_plan_after_package_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let write = |path: &str, body: &str| std::fs::write(root.join(path), body).unwrap();
+    let commit = || {
+        git_ok(root, &["add", "."]);
+        git_ok(
+            root,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-m",
+                "change",
+            ],
+        );
+    };
+    git_ok(root, &["init", "-b", "master"]);
+    write(
+        "Cargo.toml",
+        "[workspace]\nmembers=['a','b']\nresolver='3'\n",
+    );
+    for name in ["a", "b"] {
+        std::fs::create_dir_all(root.join(name).join("src")).unwrap();
+        write(
+            &format!("{name}/Cargo.toml"),
+            &format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2024'\n"),
+        );
+        write(&format!("{name}/src/lib.rs"), "");
+    }
+    commit();
+    write("a/src/lib.rs", "pub fn a() {}");
+    commit();
+    git_ok(root, &["branch", "comparison"]);
+    write("b/src/lib.rs", "pub fn b() {}");
+    commit();
+    let mut run = crate::Run::unrecorded("fixture", "test", &[]);
+    run.root = root.into();
+    run.tree = Tree::observe(root);
+    let base = git(root, &["rev-parse", "comparison"]).unwrap();
+    let selected = run
+        .select_tests(
+            "test",
+            crate::Nextest {
+                args: files(&["--base", "comparison"]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        selected.comparison().unwrap().plan.build,
+        Some(["b".to_string()].into())
+    );
+    git_ok(root, &["branch", "-f", "comparison", "HEAD~2"]);
+    // Stop at setup. The execution record must still describe the build of b.
+    let result = run.run_selected(&selected, |_| Err("stop before cargo".into()));
+    assert_eq!(result.unwrap_err().to_string(), "stop before cargo");
+    let recorded = &run.selections[0];
+    assert_eq!(recorded["changes"]["base"], base.trim());
+    assert_eq!(recorded["changes"]["packages"], serde_json::json!(["b"]));
+    assert_eq!(
+        recorded["arguments"],
+        serde_json::json!(["-E", "rdeps(=b)", "-p", "b"])
+    );
+}
+
+#[test]
+fn explicit_failed_tests_cannot_pass_on_an_unchanged_checkout() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git_ok(root, &["init", "-b", "master"]);
+    std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers=[]\n").unwrap();
+    git_ok(root, &["add", "."]);
+    git_ok(
+        root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-m",
+            "initial",
+        ],
+    );
+    let narrowing = Narrowing {
+        failed: Some([("app".into(), "failed_test".into())].into()),
+        ..Narrowing::default()
+    };
+    assert!(narrowed(root, &files(&["--base", "HEAD"]), &narrowing).is_err());
+}
+
+#[test]
+fn isolated_failures_keep_the_workspace_builds_unified_features() {
+    use crate::{Nextest, Run, TestStatus};
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("workspace");
+    for (name, deps, source) in [
+        (
+            "shared",
+            "[features]\nstrict=[]",
+            "pub const STRICT: bool = cfg!(feature=\"strict\");",
+        ),
+        (
+            "producer",
+            "[dev-dependencies]\nshared={path='../shared',features=['strict']}",
+            "",
+        ),
+        (
+            "consumer",
+            "[dependencies]\nshared={path='../shared'}",
+            "#[test] fn sensitive() { assert!(!shared::STRICT); }",
+        ),
+    ] {
+        let member = root.join(name);
+        fs::create_dir_all(member.join("src")).unwrap();
+        fs::write(
+            member.join("Cargo.toml"),
+            format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2024'\n{deps}\n"),
+        )
+        .unwrap();
+        fs::write(member.join("src/lib.rs"), source).unwrap();
+    }
+    let manifest = "[workspace]\nmembers=['shared','producer','consumer']\nresolver='3'\n";
+    fs::write(root.join("Cargo.toml"), manifest).unwrap();
+    fs::write(root.join(".gitignore"), "/Cargo.lock\n/target/\n").unwrap();
+    git_ok(&root, &["init", "-q"]);
+    git_ok(&root, &["add", "."]);
+    git_ok(
+        &root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+        ],
+    );
+    // Only the candidate contains this package. The base must still build
+    // producer, even though no test in producer failed.
+    fs::create_dir_all(root.join("added/src")).unwrap();
+    fs::write(
+        root.join("added/Cargo.toml"),
+        "[package]\nname='added'\nversion='0.1.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    fs::write(root.join("added/src/lib.rs"), "").unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        manifest.replace("'consumer'", "'consumer','added'"),
+    )
+    .unwrap();
+
+    let execute = |args, junit| {
+        let mut run = Run::unrecorded("fixture", "check", &[]);
+        run.root = root.clone();
+        run.tree = Tree::observe(&root);
+        run.nextest(
+            "test",
+            &Nextest {
+                args,
+                env: vec![(
+                    "CARGO_TARGET_DIR".into(),
+                    root.join("target").display().to_string(),
+                )],
+                junit,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        run.tests
+            .iter()
+            .find(|t| t.name == "sensitive")
+            .unwrap()
+            .status
+    };
+    let report = dir.path().join("failed.xml");
+    let args = files(&["--offline", "--tests"]);
+    assert_eq!(
+        execute(files(&["--offline", "-p", "consumer"]), None),
+        TestStatus::Passed
+    );
+    assert_eq!(
+        execute(
+            files(&["--offline", "--tests", "--base=HEAD"]),
+            Some(report.clone())
+        ),
+        TestStatus::Failed
+    );
+    let retry = Narrowing {
+        base: Some("HEAD".into()),
+        rerun: Some(report.clone()),
+        failed: None,
+    };
+    let (alone, empty) = narrowed(&root, &args, &retry).unwrap();
+    assert!(!empty);
+    assert_eq!(execute(alone, None), TestStatus::Failed);
+
+    fs::write(root.join("Cargo.toml"), manifest).unwrap();
+    let at_base = Narrowing {
+        base: None,
+        rerun: Some(report),
+        failed: None,
+    };
+    let (base, empty) = narrowed(&root, &args, &at_base).unwrap();
+    assert!(!empty);
+    // Without producer's feature the first case would wrongly block an
+    // existing failure, and the second would forgive a regression.
+    let old_failure = execute(base.clone(), None);
+    fs::write(
+        root.join("consumer/src/lib.rs"),
+        "#[test] fn sensitive() { assert!(shared::STRICT); }",
+    )
+    .unwrap();
+    let regression = execute(base, None);
+    assert_eq!(
+        (old_failure, regression),
+        (TestStatus::Failed, TestStatus::Passed)
     );
 }

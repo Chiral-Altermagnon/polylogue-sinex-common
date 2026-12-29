@@ -107,54 +107,51 @@ fn independent_heads_cover_dependents_and_exact_integration_targets() {
     fs::create_dir(root.join("reader/tests")).unwrap();
     fs::write(
         root.join("reader/tests/archive.rs"),
-        "#[test] fn empty() {}\n",
+        "#[test] fn archive_empty() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("reader/src/lib.rs"),
+        "#[test] fn read() {}\n#[test]\nfn empty() {\n    assert!(true);\n}\n",
     )
     .unwrap();
     let base = commit();
     let heads = [
-        "model/src/lib.rs",
-        "reader/tests/archive.rs",
-        "writer/src/lib.rs",
+        ("model/src/lib.rs", "pub fn changed() {}\n"),
+        (
+            "reader/tests/archive.rs",
+            "#[test] fn archive_empty() { panic!() }\n",
+        ),
+        ("writer/src/lib.rs", "pub fn changed() {}\n"),
+        (
+            "reader/src/lib.rs",
+            "#[test] fn read() {}\n#[test]\nfn empty() {\n    assert!(false);\n}\n",
+        ),
     ]
-    .map(|path| {
+    .map(|(path, body)| {
         git(&["checkout", "--detach", &base]);
-        fs::write(root.join(path), "pub fn changed() {}\n").unwrap();
+        fs::write(root.join(path), body).unwrap();
         commit()
     });
     fs::write(root.join("Cargo.toml"), "unrelated local change").unwrap();
-    let suspects = |cases: &[&str]| {
+    let suspects = |cases: &[(&str, &str)]| {
         let tests = cases
             .iter()
-            .map(|id| (id.to_string(), "empty".into()))
+            .map(|(binary, name)| (binary.to_string(), name.to_string()))
             .collect();
         attribute(root, &base, &heads, &tests).unwrap()
     };
-    assert_eq!(suspects(&["reader"]), [0]);
-    assert_eq!(suspects(&["reader::archive"]), [0, 1]);
-    assert_eq!(suspects(&["reader", "writer"]), [0, 2]);
-    assert!(suspects(&["reader", "unknown"]).is_empty());
+    let reader = ("reader", "empty");
+    assert_eq!(suspects(&[reader]), [0, 3]);
+    // The function filter is a substring within the package, including its integration tests.
+    assert_eq!(suspects(&[("reader::archive", "archive_empty")]), [0, 1, 3]);
+    assert_eq!(suspects(&[reader, ("writer", "write")]), [0, 2, 3]);
+    assert!(suspects(&[reader, ("unknown", "other")]).is_empty());
+    assert_eq!(suspects(&[("reader", "read")]), [0]);
     assert_eq!(
         fs::read_to_string(root.join("Cargo.toml")).unwrap(),
         "unrelated local change"
     );
-}
-
-#[test]
-fn function_only_edits_match_the_selected_name_within_the_package() {
-    let selection = Selection::Tests(Tests {
-        functions: [("reader".to_owned(), ["empty".to_owned()].into())].into(),
-        ..Tests::default()
-    });
-    let selected = |suite: &str, name: &str| {
-        matches_case(
-            &selection,
-            Some(&BTreeSet::new()),
-            &(suite.to_owned(), name.to_owned()),
-        )
-    };
-    assert!(selected("reader", "archive::empty"));
-    assert!(!selected("reader", "archive::read"));
-    assert!(!selected("writer", "archive::empty"));
 }
 
 #[test]

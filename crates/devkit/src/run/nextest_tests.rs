@@ -169,13 +169,12 @@ fn a_changed_selection_error_fails_the_recorded_run() {
     let mut run = Run::unrecorded("selection", "test", &[]);
     run.root = fixture.path().into();
     assert!(
-        run.nextest_with_setup(
+        run.select_tests(
             "test",
-            &Nextest {
+            Nextest {
                 args: vec!["--base".into(), "does-not-exist".into()],
                 ..Nextest::default()
             },
-            |_| panic!("invalid selections must not prepare fixtures"),
         )
         .is_err()
     );
@@ -266,6 +265,7 @@ fn native_package_selection_builds_dependencies_without_unrelated_test_targets()
     let execute = |args: &[&str]| {
         let mut run = Run::unrecorded("package-selection", "test", &[]);
         run.root = root.into();
+        run.tree = Tree::observe(root);
         run.target = Some(target.clone());
         let result = run.nextest(
             "test",
@@ -581,5 +581,81 @@ fn concurrent_report_child() {
     fs::write(shared.join(format!("{label}.written")), "ready").unwrap();
     if label == "one" {
         wait("two.written");
+    }
+}
+
+#[test]
+fn a_failing_case_cannot_skip_declaration_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("Cargo.toml"), "[workspace]\n[package]\nname='engine'\nversion='0.1.0'\nedition='2024'\n[package.metadata.devkit.read-by-tests]\n'cases'=['missing_reader']\n").unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "#[test] fn actual_reader() { panic!(\"fixture\"); }",
+    )
+    .unwrap();
+    fs::write(root.join(".gitignore"), "/target/\n/Cargo.lock\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "."],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let options = Nextest {
+        args: vec!["--offline".into()],
+        env: vec![(
+            "CARGO_TARGET_DIR".into(),
+            root.join("target").display().to_string(),
+        )],
+        ..Nextest::default()
+    };
+    for valid in [false, true] {
+        if valid {
+            let manifest = root.join("Cargo.toml");
+            fs::write(
+                &manifest,
+                fs::read_to_string(&manifest)
+                    .unwrap()
+                    .replace("missing_reader", "actual_reader"),
+            )
+            .unwrap();
+        }
+        let mut run = Run::unrecorded("engine", "check", &[]);
+        run.root = root.into();
+        run.tree = Tree::observe(root);
+        run.nextest("test", &options).unwrap();
+        assert!(
+            run.tests
+                .iter()
+                .any(|test| test.status == TestStatus::Failed)
+        );
+        let result = run.step("readers", |run| {
+            crate::select::Workspace::read(root)?.check_input_readers(&run.tests)?;
+            Ok(())
+        });
+        if valid {
+            result.unwrap();
+            assert_eq!(run.finish(), ExitCode::from(100));
+        } else {
+            assert!(result.unwrap_err().to_string().contains("missing_reader"));
+            assert_eq!(run.finish(), ExitCode::FAILURE);
+        }
     }
 }
