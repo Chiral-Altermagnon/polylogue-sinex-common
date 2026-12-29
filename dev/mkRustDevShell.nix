@@ -13,24 +13,32 @@ let
       git config --local core.hooksPath .githooks
     fi
   '';
-  # sccache hashes every CARGO_* variable, so a target directory chosen per
-  # checkout through CARGO_TARGET_DIR would make every checkout miss the
-  # others' entries; the compiler never reads it.
+  # The host's compiler cache serves every checkout, also for incremental
+  # builds: a source path counts from its Git worktree, except where a crate
+  # reads its own folder with env!, which is cached per worktree. Needs
+  # sccache 0.23. SQLx macros read files and databases the cache cannot see.
   sccacheRustc = pkgs.writeShellScript "sccache-rustc" ''
-    # Cargo has already chosen incrementality for this particular crate.
-    # Keep those units local, including when Cargo chose it by profile.
     for compiler_arg in "$@"; do
-      case "$compiler_arg" in incremental=*|-Cincremental=*|sqlx=*|sqlx_macros=*|--extern=sqlx=*|--extern=sqlx_macros=*) exec "$@" ;; esac
+      case "$compiler_arg" in sqlx=*|sqlx_macros=*|--extern=sqlx=*|--extern=sqlx_macros=*) exec "$@" ;; esac
     done
-    # sccache rejects an inherited 1 even for rustc -vV. Match the
-    # environment of a non-incremental job for its cacheable dependencies.
-    if [ "''${CARGO_INCREMENTAL:-}" = 1 ]; then
-      export CARGO_INCREMENTAL=0
-    fi
-    unset CARGO_TARGET_DIR
-    exec "''${SCCACHE_CLIENT:-${lib.getExe pkgs.sccache}}" "$@"
+    export SCCACHE_BASEDIRS_GIT_ROOT=1 SCCACHE_ALLOW_INCREMENTAL=cache
+    export SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS=CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH
+    exec "$SCCACHE_CLIENT" "$@"
   '';
 
+  # A shell can inherit an older client across a host switch. It rejects
+  # incremental builds even when SCCACHE_ALLOW_INCREMENTAL is set.
+  enableCache = ''
+    if [ -x "''${SCCACHE_CLIENT:-}" ] &&
+       cache_version=$("$SCCACHE_CLIENT" --version 2>/dev/null) &&
+       [[ $cache_version =~ ^sccache\ ([0-9]+)\.([0-9]+)\.[0-9]+$ ]] &&
+       (( BASH_REMATCH[1] > 0 || BASH_REMATCH[2] >= 23 )); then
+      export RUSTC_WRAPPER=${sccacheRustc}
+      # A server lost mid-run falls back to a local compilation.
+      export SCCACHE_IGNORE_SERVER_IO_ERROR=1
+    fi
+    unset cache_version
+  '';
 in
 {
   format = pkgs.mkShellNoCC {
@@ -55,7 +63,6 @@ in
           cargo-fuzz
           cargo-deny
           mold
-          sccache
           pkg-config
         ]);
       RUST_SRC_PATH = "${toolchain}/lib/rustlib/src/rust/library";
@@ -64,38 +71,43 @@ in
       TZDIR = "${pkgs.tzdata}/share/zoneinfo";
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C force-frame-pointers=yes -C link-arg=-fuse-ld=mold -C link-arg=-Wl,--compress-debug-sections=zlib";
       shellHook = ''
-        # Where the host runs a shared compiler cache server (SCCACHE_DIR and
-        # SCCACHE_SERVER_UDS name it and its socket exists), compilations go
-        # through it. The shell never starts, waits for or stops a server: one
-        # started by a job's compilation would end with that job. Without it,
-        # builds run uncached.
+        # Where the host runs a shared compiler cache server (SCCACHE_DIR,
+        # SCCACHE_SERVER_UDS and SCCACHE_CLIENT name it and its socket exists),
+        # compilations go through it. The shell never starts, waits for or
+        # stops a server: one started by a job's compilation would end with
+        # that job. Without it, builds run uncached.
         if [ -n "''${SCCACHE_DIR:-}" ] && [ -S "''${SCCACHE_SERVER_UDS:-}" ] && [ -z "''${RUSTC_WRAPPER:-}" ]; then
-          if [ -x "''${SCCACHE_CLIENT:-${lib.getExe pkgs.sccache}}" ]; then
-            export RUSTC_WRAPPER=${sccacheRustc}
-            # A server lost mid-run falls back to a local compilation.
-            export SCCACHE_IGNORE_SERVER_IO_ERROR=1
-          fi
+          ${enableCache}
         fi
       ''
       + installGitHooks;
     }
   );
   compiler-cache = pkgs.runCommand "polylogue-compiler-cache" { } ''
-    export CARGO_INCREMENTAL=1 CARGO_TARGET_DIR=/checkout/target
     export SCCACHE_CLIENT=${pkgs.writeShellScript "mock-sccache" ''
       set -eu
-      test "$CARGO_INCREMENTAL" = 0
-      test -z "''${CARGO_TARGET_DIR+x}"
+      if [ "$1" = --version ]; then
+        echo "sccache $VERSION"
+        exit 0
+      fi
+      test "$SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS" = CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH
+      test "$SCCACHE_BASEDIRS_GIT_ROOT" = 1
+      test "$SCCACHE_ALLOW_INCREMENTAL" = cache
       exec env VIA_CACHE=1 "$@"
     ''}
-    local_unit='test -z "$VIA_CACHE" && test "$CARGO_INCREMENTAL" = 1 && test "$CARGO_TARGET_DIR" = /checkout/target'
-    cached_unit='test "$VIA_CACHE" = 1'
-    ${sccacheRustc} bash -c "$local_unit" rustc -C incremental=/checkout/state
-    ${sccacheRustc} bash -c "$local_unit" rustc -Cincremental=/checkout/state
-    ${sccacheRustc} bash -c "$cached_unit" rustc --crate-type lib
-    ${sccacheRustc} bash -c "$cached_unit" rustc -vV
-    CARGO_INCREMENTAL=0 ${sccacheRustc} bash -c "$cached_unit" rustc --crate-type lib
-    ${sccacheRustc} bash -c "$local_unit" rustc --extern sqlx=/lib/libsqlx.rlib
+    export VERSION
+    for VERSION in 0.19.0 0.22.9 unknown; do
+      ${enableCache}
+      test -z "''${RUSTC_WRAPPER:-}"
+    done
+    for VERSION in 0.23.0 0.24.1 1.0.0; do
+      unset RUSTC_WRAPPER
+      ${enableCache}
+      test "$RUSTC_WRAPPER" = ${sccacheRustc}
+    done
+    "$RUSTC_WRAPPER" bash -c 'test "$VIA_CACHE" = 1' rustc -C incremental=/checkout/state
+    "$RUSTC_WRAPPER" bash -c 'test "$VIA_CACHE" = 1' rustc --crate-type lib
+    "$RUSTC_WRAPPER" bash -c 'test -z "$VIA_CACHE"' rustc --extern sqlx=/lib/libsqlx.rlib
     touch "$out"
   '';
 }
